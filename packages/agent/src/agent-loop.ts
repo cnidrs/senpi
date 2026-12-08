@@ -144,22 +144,81 @@ export async function runAgentLoop(
 	signal: AbortSignal | undefined,
 	streamFn: StreamFn,
 ): Promise<AgentMessage[]> {
-	const initialMessages = declareToolChanges(context, prompts, config.model);
-	const newMessages: AgentMessage[] = [...initialMessages];
+	const allowInput = config.allowInput;
+	const allowed = allowInput ? prompts.filter((message) => allowInput(message) !== false) : prompts;
+	if (prompts.length > 0 && allowed.length === 0) {
+		await emit({ type: "agent_start" });
+		await emit({ type: "agent_end", messages: [] });
+		return [];
+	}
+	// Compute tool bookkeeping before events, as for an ordinary prompt, but don't pre-append a mixed batch.
+	const initialMessages = declareToolChanges(context, allowed, config.model);
+	const hasBoundInput = allowed.some((message) => allowInput?.(message) === true);
+	const newMessages: AgentMessage[] = hasBoundInput ? [] : initialMessages.slice();
 	const currentContext: AgentContext = {
 		...context,
-		messages: [...context.messages, ...initialMessages],
+		messages: [...context.messages, ...newMessages],
 	};
 
 	await emit({ type: "agent_start" });
 	await emit({ type: "turn_start" });
-	for (const message of initialMessages) {
-		await emit({ type: "message_start", message });
-		await emit({ type: "message_end", message });
+	if (!hasBoundInput) {
+		for (const message of initialMessages) {
+			await emit({ type: "message_start", message });
+			await emit({ type: "message_end", message });
+		}
+	} else if (
+		!allowed.some((message) => allowInput?.(message) !== false) ||
+		!(await appendTurnInputs(
+			currentContext,
+			newMessages,
+			initialMessages,
+			config,
+			emit,
+			allowed.some((message) => allowInput?.(message) === undefined),
+		))
+	) {
+		await emit({ type: "agent_end", messages: newMessages });
+		return newMessages;
 	}
 
 	await runLoop(currentContext, newMessages, config, signal, emit, streamFn ?? getDefaultStreamFn());
 	return newMessages;
+}
+
+/** A synthetic tool declaration cannot pay for a request that required actual input. */
+async function appendTurnInputs(
+	context: AgentContext,
+	newMessages: AgentMessage[],
+	messages: AgentMessage[],
+	config: AgentLoopConfig,
+	emit: AgentEventSink,
+	hasOrdinaryInput: boolean,
+): Promise<boolean> {
+	const allowInput = config.allowInput;
+	let hasInput = hasOrdinaryInput;
+	for (const message of messages) {
+		const allowed = allowInput?.(message);
+		if (allowed === false) continue;
+		if (allowed === true) {
+			// Commit one carrier at a time. A throwing start listener cannot suppress its terminal event.
+			context.messages.push(message);
+			newMessages.push(message);
+			hasInput = true;
+			try {
+				config.onBoundInputAppended?.(message);
+				await emit({ type: "message_start", message });
+			} finally {
+				await emit({ type: "message_end", message });
+			}
+		} else {
+			await emit({ type: "message_start", message });
+			await emit({ type: "message_end", message });
+			context.messages.push(message);
+			newMessages.push(message);
+		}
+	}
+	return hasInput;
 }
 
 export async function runAgentLoopContinue(
@@ -265,6 +324,7 @@ async function runLoop(
 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 	while (true) {
 		let hasMoreToolCalls = true;
+		let queueOnly = pendingMessages.length > 0 && !firstProviderRequest && !explicitContinuation;
 
 		// Inner loop: process tool calls and steering messages
 		while (hasMoreToolCalls || pendingMessages.length > 0) {
@@ -295,20 +355,27 @@ async function runLoop(
 				}
 			}
 
-			// Process prepared and queued messages before the next assistant response.
-			for (const message of declareToolChanges(
-				currentContext,
-				[...preparedMessages, ...pendingMessages],
-				config.model,
-			)) {
-				await emit({ type: "message_start", message });
-				await emit({ type: "message_end", message });
-				currentContext.messages.push(message);
-				newMessages.push(message);
-			}
+			const allowInput = config.allowInput;
+			const inputs = [...preparedMessages, ...pendingMessages].filter((message) => allowInput?.(message) !== false);
 			preparedMessages = [];
 			pendingMessages = [];
+			const hasInput =
+				(!queueOnly || inputs.length > 0) &&
+				(await appendTurnInputs(
+					currentContext,
+					newMessages,
+					declareToolChanges(currentContext, inputs, config.model),
+					config,
+					emit,
+					inputs.some((message) => allowInput?.(message) === undefined),
+				));
+			if (queueOnly && !hasInput) {
+				hasMoreToolCalls = false;
+				pendingMessages = await drainSteering();
+				continue;
+			}
 
+			explicitContinuation = false;
 			const requestUpdate = await config.prepareRequest?.(
 				{
 					context: currentContext,
@@ -453,16 +520,13 @@ async function runLoop(
 			if (!toolBatchTerminated) {
 				pendingMessages = await drainSteering();
 			}
-			if (hasMoreToolCalls || pendingMessages.length > 0) {
-				explicitContinuation = false;
-			}
+			queueOnly = !hasMoreToolCalls && !explicitContinuation;
 		}
 
 		// Agent would stop here. Check for follow-up messages.
 		const followUpMessages = await drainFollowUp();
 		if (followUpMessages.length > 0) {
 			// Set as pending so inner loop processes them
-			explicitContinuation = false;
 			pendingMessages = followUpMessages;
 			continue;
 		}

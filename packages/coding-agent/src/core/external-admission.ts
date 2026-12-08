@@ -84,13 +84,49 @@ export interface DeliveryStamp {
 	readonly remoteOrigin?: SessionControlRemoteOrigin;
 	readonly chainCount?: number;
 	readonly turnMark?: InputTurnMark;
+	/** Opt-in, in-process delivery: always uses a native queue, never the idle start/held-notice path. */
+	readonly retirementBound?: boolean;
 }
 
 /**
  * `capped`: a start answered held with the engine-turn cap. `held`: a start answered held by a hold a peer cannot
  * release, until its held notice is written. Neither opens a run, so neither is busy nor joined (senpi#7628).
  */
-type PendingLane = ExternalDeliverAs | "start" | "capped" | "held" | (() => boolean);
+type PendingLane =
+	| ExternalDeliverAs
+	| "start"
+	| "capped"
+	| "held"
+	| (() => boolean)
+	| BoundDelivery;
+
+type BoundDeliveryOutcome =
+	| { readonly kind: "cancelled" }
+	| { readonly kind: "written"; readonly entryId: string }
+	| { readonly kind: "refused" };
+
+type BoundDeliveryReceipt = {
+	readonly deliveryId: string;
+	outcome?: BoundDeliveryOutcome;
+};
+
+type BoundDelivery = {
+	readonly receipt: BoundDeliveryReceipt;
+	readonly message: AgentMessage;
+	phase: "queued" | "appended" | "writing" | "cancelling";
+};
+
+export type BoundDeliveryDrainStatus =
+	| { readonly status: "unconfirmed" }
+	| {
+			readonly status: "draining" | "complete";
+			readonly attempts: readonly {
+				readonly deliveryId: string;
+				readonly outcome: BoundDeliveryOutcome | { readonly kind: "pending" };
+			}[];
+	  };
+
+const BOUND_DELIVERY_RETIRED = "session_retired: bound delivery admission is closed";
 
 export class ExternalAdmission {
 	private turnEpochValue = 0;
@@ -104,6 +140,9 @@ export class ExternalAdmission {
 	private readonly admittedListeners = new Set<(admitted: ExternalMessageAdmitted) => void>();
 	private editorSource: (() => EditorHoldState) | undefined;
 	private closedReason: string | undefined;
+	/** Installing the closed set is the cutoff, including when the set is empty. */
+	private retirementDrain: readonly BoundDeliveryReceipt[] | undefined;
+	private readonly boundDeliveries = new WeakMap<AgentMessage, BoundDelivery>();
 	private readonly port: ExternalAdmissionPort;
 	private readonly inputHolds = new Set<InputHoldState>();
 	private readonly settledListeners = new Set<() => void>();
@@ -192,6 +231,95 @@ export class ExternalAdmission {
 		this.closedReason = undefined;
 	}
 
+	/** Permanently fences bound deliveries and returns the unappended carriers, including claimed ones. */
+	retireBoundDeliveries(): AgentMessage[] {
+		if (this.retirementDrain !== undefined) return [];
+		const attempts = [...this.pending.values()].filter((lane): lane is BoundDelivery => typeof lane === "object");
+		this.retirementDrain = attempts.map((attempt) => attempt.receipt);
+		const queued: AgentMessage[] = [];
+		for (const attempt of attempts) {
+			if (attempt.phase !== "queued") continue;
+			attempt.phase = "cancelling";
+			queued.push(attempt.message);
+		}
+		return queued;
+	}
+
+	boundDeliveryDrainStatus(): BoundDeliveryDrainStatus {
+		const drain = this.retirementDrain;
+		if (drain === undefined) return { status: "unconfirmed" };
+		return {
+			status: drain.every((attempt) => attempt.outcome !== undefined) ? "complete" : "draining",
+			attempts: drain.map(({ deliveryId, outcome }) => ({
+				deliveryId,
+				outcome: outcome ? { ...outcome } : { kind: "pending" },
+			})),
+		};
+	}
+
+	isBoundInput(message: AgentMessage): boolean {
+		return this.boundDeliveries.has(message);
+	}
+
+	/** Undefined for ordinary input. Bound carriers must still own their pending slot. */
+	allowBoundInput(message: AgentMessage): boolean | undefined {
+		const attempt = this.boundDeliveries.get(message);
+		if (attempt === undefined) return undefined;
+		return this.retirementDrain === undefined && attempt.phase === "queued" && this.ownsBoundDelivery(attempt);
+	}
+
+	markBoundInputAppended(message: AgentMessage): void {
+		const attempt = this.boundDeliveries.get(message);
+		if (attempt?.phase === "queued" && this.ownsBoundDelivery(attempt)) attempt.phase = "appended";
+	}
+
+	isBoundInputAwaitingPersistence(message: AgentMessage): boolean {
+		const attempt = this.boundDeliveries.get(message);
+		return attempt?.phase === "appended" && this.ownsBoundDelivery(attempt);
+	}
+
+	/** Claim the append, not the outcome: a buffered entry still belongs to this attempt. */
+	beginBoundInputWrite(message: AgentMessage): boolean {
+		const attempt = this.boundDeliveries.get(message);
+		if (attempt?.phase !== "appended" || !this.ownsBoundDelivery(attempt)) return false;
+		attempt.phase = "writing";
+		return true;
+	}
+
+	/** Called only after native removal or abandonment. False leaves appended or already settled attempts alone. */
+	cancelBoundInput(message: AgentMessage): boolean | undefined {
+		const attempt = this.boundDeliveries.get(message);
+		if (attempt === undefined) return undefined;
+		if ((attempt.phase !== "queued" && attempt.phase !== "cancelling") || !this.ownsBoundDelivery(attempt)) return false;
+		this.finishBoundDelivery(attempt, { kind: "cancelled" });
+		return true;
+	}
+
+	private ownsBoundDelivery(attempt: BoundDelivery): boolean {
+		return this.pending.get(attempt.receipt.deliveryId) === attempt;
+	}
+
+	private finishBoundDelivery(attempt: BoundDelivery, outcome: BoundDeliveryOutcome): void {
+		attempt.receipt.outcome = outcome;
+		this.pending.delete(attempt.receipt.deliveryId);
+	}
+
+	/** A native run has stopped consuming input. Keep queued carriers, including those given back. */
+	takeUnsettledRunInputs(queued: readonly AgentMessage[]): { abandoned: AgentMessage[]; appended: AgentMessage[] } {
+		const stillQueued = new Set(queued);
+		const abandoned: AgentMessage[] = [];
+		const appended: AgentMessage[] = [];
+		for (const lane of this.pending.values()) {
+			if (typeof lane !== "object") continue;
+			if (lane.phase === "appended") appended.push(lane.message);
+			else if (lane.phase === "queued" && !stillQueued.has(lane.message)) {
+				lane.phase = "cancelling";
+				abandoned.push(lane.message);
+			}
+		}
+		return { abandoned, appended };
+	}
+
 	gate(): SessionAdmissionGate {
 		const editor = this.editorSource?.() ?? { revision: 0 };
 		const base = { editor_revision: editor.revision, turn_epoch: this.turnEpochValue };
@@ -211,12 +339,18 @@ export class ExternalAdmission {
 
 	private admitOnce(input: AdmitExternalMessageInput, stamp: DeliveryStamp): ExternalAdmissionAnswer {
 		if (this.closedReason !== undefined) throw new Error(this.closedReason);
+		const bound = stamp.retirementBound === true;
+		if (bound && this.retirementDrain !== undefined) throw new Error(BOUND_DELIVERY_RETIRED);
+		const whenIdle = bound ? "queue" : input.whenIdle;
 		const turn_epoch = this.turnEpochValue;
 		const id = input.delivery_id;
+		const alreadyAdmitted = (): ExternalAdmissionResult => ({
+			kind: "already_admitted",
+			turn_epoch,
+			...this.position(id),
+		});
 		this.releaseRestored();
-		if (this.pending.has(id) || this.emitted.has(id) || this.failed.has(id)) {
-			return { kind: "already_admitted", turn_epoch, ...this.position(id) };
-		}
+		if (this.hasDelivery(id)) return alreadyAdmitted();
 		// Every entry point shares the cap, and nothing is written past it, so the sender keeps the delivery (senpi#7628).
 		if (this.heldPeerDeliveryCount() >= MAX_HELD_PEER_DELIVERIES) return { kind: "held_deliveries_full", turn_epoch };
 		if (!this.gate().can_admit) return { kind: "held_draft", turn_epoch };
@@ -230,9 +364,10 @@ export class ExternalAdmission {
 			return { kind: "turn_conflict", turn_epoch };
 		}
 		const message = deliveryMessage(input, stamp);
-		if (!this.isBusy() && input.whenIdle !== "queue") {
+		if (!this.isBusy() && whenIdle !== "queue") {
 			const holds = this.port.heldBy();
 			const cap = holds.length > 0 ? undefined : this.port.cappedBy();
+			if (this.hasDelivery(id)) return alreadyAdmitted();
 			this.pending.set(id, holds.length > 0 ? "held" : cap === undefined ? "start" : "capped");
 			this.startIssuedAt = turn_epoch;
 			// A start that settles without writing the entry left it queued for later (the runtime's
@@ -251,22 +386,36 @@ export class ExternalAdmission {
 		// Input meant to start a turn that finds a delivery start whose run has not begun joins that start, as a prompt
 		// joins a pending prompt start: the run takes the steering queue before its first provider request (omo#14972).
 		const startTurn = this.pendingStartTurn();
-		if (input.whenIdle !== "queue" && startTurn !== undefined) {
-			this.pending.set(id, "steer");
-			this.port.enqueue(message, "steer");
+		if (whenIdle !== "queue" && startTurn !== undefined) {
+			if (!this.enqueue(id, message, "steer", bound)) return alreadyAdmitted();
 			return { kind: "steered", turn_epoch: startTurn };
 		}
 		if (input.deliverAs === "steer" && this.isBusy()) {
 			if (input.expected_turn_id === undefined) return { kind: "turn_conflict", turn_epoch };
-			this.pending.set(id, "steer");
-			this.port.enqueue(message, "steer");
+			if (!this.enqueue(id, message, "steer", bound)) return alreadyAdmitted();
 			return { kind: "steered", turn_epoch };
 		}
 		// Mid-turn follow-up, or input an idle session holds for its next turn in the mode it was sent as.
 		const mode = this.isBusy() ? "followUp" : input.deliverAs;
-		this.pending.set(id, mode);
-		this.port.enqueue(message, mode);
+		if (!this.enqueue(id, message, mode, bound)) return alreadyAdmitted();
 		return { kind: "queued", turn_epoch, ...this.position(id) };
+	}
+
+	private hasDelivery(id: string): boolean {
+		return this.pending.has(id) || this.emitted.has(id) || this.failed.has(id);
+	}
+
+	private enqueue(id: string, message: SessionControlDeliveryMessage, lane: ExternalDeliverAs, bound: boolean): boolean {
+		// Admission callbacks can retire the session or reserve the same id reentrantly.
+		if (bound && this.retirementDrain !== undefined) throw new Error(BOUND_DELIVERY_RETIRED);
+		if (this.hasDelivery(id)) return false;
+		if (bound) {
+			const attempt: BoundDelivery = { receipt: { deliveryId: id }, message, phase: "queued" };
+			this.boundDeliveries.set(message, attempt);
+			this.pending.set(id, attempt);
+		} else this.pending.set(id, lane);
+		this.port.enqueue(message, lane);
+		return true;
 	}
 
 	/**
@@ -292,11 +441,11 @@ export class ExternalAdmission {
 	}
 
 	/** A message's transcript entry was written: the file takes writes; a delivery's own entry makes it emitted. */
-	observePersisted(message: AgentMessage): void {
+	observePersisted(message: AgentMessage, entryId?: string): void {
 		this.fileTakesWrites = true;
 		// A folded turn's one entry carries a run of held deliveries: it settles each of them (senpi#7628).
-		for (const id of deliveryIdsOf(message)) {
-			if (this.emitted.has(id)) continue;
+		for (const id of this.settlementIds(message, entryId === undefined ? undefined : { kind: "written", entryId })) {
+			if (this.emitted.has(id) || typeof this.pending.get(id) === "object") continue;
 			this.pending.delete(id);
 			this.emitted.add(id);
 			for (const listener of this.emittedListeners) listener(id);
@@ -309,11 +458,21 @@ export class ExternalAdmission {
 	 */
 	observeRefused(message: AgentMessage, error: string): void {
 		this.fileTakesWrites = false;
-		for (const id of deliveryIdsOf(message)) {
-			if (this.emitted.has(id)) continue;
+		for (const id of this.settlementIds(message, { kind: "refused" })) {
+			if (this.emitted.has(id) || typeof this.pending.get(id) === "object") continue;
 			this.pending.delete(id);
 			this.failed.set(id, error);
 		}
+	}
+
+	private settlementIds(message: AgentMessage, outcome: BoundDeliveryOutcome | undefined): readonly string[] {
+		// `message_end` can replace the payload in place, but cannot transfer admission ownership.
+		const attempt = this.boundDeliveries.get(message);
+		if (attempt === undefined) return deliveryIdsOf(message);
+		if (outcome === undefined || !this.ownsBoundDelivery(attempt)) return [];
+		if (attempt.phase !== "writing" && !(attempt.phase === "appended" && outcome.kind === "refused")) return [];
+		this.finishBoundDelivery(attempt, outcome);
+		return [attempt.receipt.deliveryId];
 	}
 
 	/** Whether admission answered this delivery held with the engine-turn cap, so its start must open no run (senpi#7138). */
@@ -333,14 +492,14 @@ export class ExternalAdmission {
 	dropQueued(): void {
 		this.releaseRestored();
 		for (const [id, lane] of this.pending) {
-			if (lane !== "start" && lane !== "capped" && lane !== "held" && typeof lane !== "function")
+			if (lane !== "start" && lane !== "capped" && lane !== "held" && typeof lane === "string")
 				this.pending.delete(id);
 		}
 	}
 
 	private releaseRestored(): void {
 		for (const [id, lane] of this.pending) {
-			if (typeof lane === "function" && !lane()) this.pending.delete(id);
+			if (typeof lane === "function" && !lane() && this.pending.get(id) === lane) this.pending.delete(id);
 		}
 	}
 
