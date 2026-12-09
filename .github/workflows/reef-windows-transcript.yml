@@ -1,0 +1,131 @@
+name: Reef Windows transcript
+
+on:
+  push:
+    branches: [reef/ci-windows-transcript-413bec2]
+
+permissions:
+  contents: read
+
+jobs:
+  transcript:
+    name: Windows transcript tests
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CANDIDATE_SHA: 413bec2d16a61ef14370a6b6eecf41800d57cd92
+      PI_OFFLINE: "1"
+    steps:
+      - name: Check out workflow commit and its parent
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify workflow commit and detach at candidate
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) {
+            throw 'Checkout is not at the workflow push SHA.'
+          }
+          $parents = git rev-list --parents -n 1 HEAD
+          if ($LASTEXITCODE -ne 0 -or $parents -cne "$env:GITHUB_SHA $env:CANDIDATE_SHA") {
+            throw 'Workflow commit must have exactly one parent: the pinned candidate.'
+          }
+          git checkout --detach $env:CANDIDATE_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tested = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $tested -cne $env:CANDIDATE_SHA) {
+            throw 'Detached HEAD does not match the candidate SHA.'
+          }
+          $checkedOutBranch = git branch --show-current
+          if ($LASTEXITCODE -ne 0 -or $checkedOutBranch) { throw 'Could not verify detached HEAD.' }
+          "Workflow SHA: $head"
+          "Tested SHA: $tested"
+          @("Workflow SHA: $head", "", "Tested SHA: $tested") >> $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.19.0"
+          package-manager-cache: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4"
+          no-cache: true
+
+      - name: Install locked dependencies
+        run: npm.cmd ci --ignore-scripts
+
+      - name: Build realm registry
+        working-directory: packages/realm-registry
+        run: npm.cmd run build
+
+      - name: Build telemetry
+        working-directory: packages/telemetry
+        run: npm.cmd run build
+
+      - name: Build AI
+        working-directory: packages/ai
+        run: npm.cmd run build
+
+      - name: Verify AI exports resolve to built workspace files
+        working-directory: packages/coding-agent
+        run: |
+          @'
+          import { realpathSync, statSync } from "node:fs";
+          import { fileURLToPath } from "node:url";
+          for (const name of ["oauth-refresh-error", "retry"]) {
+            const specifier = `@earendil-works/pi-ai/utils/${name}`;
+            const actual = realpathSync(fileURLToPath(import.meta.resolve(specifier)));
+            const expected = realpathSync(fileURLToPath(new URL(`../ai/dist/utils/${name}.js`, import.meta.url)));
+            if (actual !== expected || !statSync(actual).isFile()) {
+              throw new Error(`${specifier} did not resolve to the built AI workspace file`);
+            }
+            console.log(`Resolved ${specifier}: ${actual}`);
+          }
+          '@ | node --input-type=module -
+
+      - name: Run four transcript suites and report observed counts
+        working-directory: packages/coding-agent
+        run: |
+          $tested = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $tested -cne $env:CANDIDATE_SHA) {
+            throw 'HEAD no longer matches the candidate SHA; no tests were run.'
+          }
+          $files = @(
+            'test/session-manager-header-write.test.ts'
+            'test/session-manager/append-failure.test.ts'
+            'test/session-manager/append-failure-partial-write.test.ts'
+            'test/session-manager/atomic-rewrite.test.ts'
+          )
+          $report = Join-Path $env:RUNNER_TEMP 'reef-windows-transcript.json'
+          $PSNativeCommandUseErrorActionPreference = $false
+          node ../../scripts/run-tests.mjs vitest --run --bail=0 --retry=0 --reporter=verbose --reporter=json "--outputFile.json=$report" @files
+          $testExit = $LASTEXITCODE
+          "Transcript test exit status: $testExit"
+          "`nTranscript test exit status: $testExit" >> $env:GITHUB_STEP_SUMMARY
+          if (-not (Test-Path -LiteralPath $report -PathType Leaf)) {
+            Write-Warning 'Vitest did not produce counts.'
+            if ($testExit -ne 0) { exit $testExit }
+            throw 'Missing Vitest report.'
+          }
+          $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+          $counts = "Transcript tests: $($result.numPassedTests) passed, $($result.numFailedTests) failed, $($result.numPendingTests) skipped, $($result.numTodoTests) todo"
+          $counts
+          "`n$counts" >> $env:GITHUB_STEP_SUMMARY
+          if ($testExit -ne 0) { exit $testExit }
+          $reported = @($result.testResults | ForEach-Object {
+            if (-not ($_.assertionResults | Where-Object { $_.status -eq 'passed' })) {
+              throw "No test passed in $($_.name)."
+            }
+            [IO.Path]::GetRelativePath((Get-Location).Path, $_.name).Replace('\', '/')
+          })
+          if ($reported.Count -ne $files.Count -or (Compare-Object $files $reported)) {
+            throw 'Vitest did not report exactly the four intended files.'
+          }
+          exit 0
