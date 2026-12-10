@@ -102,7 +102,7 @@ const windowsArgLength = (arg) => {
   return 2 + arg.replace(/(\\*)"/g, "$1$1\\\"").replace(/(\\+)$/g, "$1$1").length;
 };
 
-export function* windowsBatches(command, args, files) {
+function* windowsBatches(command, args, files) {
   const prefixLength = 1 + windowsArgLength(command) + args.reduce((length, arg) => length + 1 + windowsArgLength(arg), 0);
   let length = prefixLength;
   let batch = [];
