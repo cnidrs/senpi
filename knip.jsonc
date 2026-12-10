@@ -703,6 +703,7 @@
         // The Bun-compiled binary entry (build-binaries.sh).
         "src/bun/cli.ts",
         // Bundled as separate entries or started by path (build-coding-agent-bundle.mjs, worker URLs, child spawns).
+        "src/modes/reef-local-child.ts",
         "src/modes/rpc/host-supervisor-entry.ts",
         "src/modes/rpc/session-worker.ts",
         "src/modes/rpc/loopless-worker.ts",

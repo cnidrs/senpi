@@ -8611,6 +8611,78 @@
 			"class": "constant",
 			"reason": "lookup data literal; never written after load"
 		},
+		"packages/coding-agent/src/modes/reef-local-child.ts#agentDir": {
+			"class": "constant",
+			"reason": "Path derived once from the private child process arguments."
+		},
+		"packages/coding-agent/src/modes/reef-local-child.ts#extension": {
+			"class": "constant",
+			"reason": "Private child process argument snapshot, not shared session state."
+		},
+		"packages/coding-agent/src/modes/reef-local-child.ts#extra": {
+			"class": "constant",
+			"reason": "Private argument snapshot used only to reject trailing arguments."
+		},
+		"packages/coding-agent/src/modes/reef-local-child.ts#launch": {
+			"class": "constant",
+			"reason": "Private child process argument snapshot, not shared session state."
+		},
+		"packages/coding-agent/src/modes/reef-local-child.ts#modelRuntime": {
+			"class": "per-copy-safe",
+			"reason": "Model runtime owned by the explicitly invoked child and its single private session."
+		},
+		"packages/coding-agent/src/modes/reef-local-child.ts#optIn": {
+			"class": "constant",
+			"reason": "Private child process argument snapshot, not shared session state."
+		},
+		"packages/coding-agent/src/modes/reef-local-child.ts#services": {
+			"class": "per-copy-safe",
+			"reason": "Services constructed for the child session; not retrieved by any other module copy."
+		},
+		"packages/coding-agent/src/modes/reef-local-child.ts#session": {
+			"class": "per-copy-safe",
+			"reason": "Session served and disposed by this private child entrypoint alone."
+		},
+		"packages/coding-agent/src/modes/reef-local-child.ts#sessionDir": {
+			"class": "constant",
+			"reason": "Path derived once from the private child process arguments."
+		},
+		"packages/coding-agent/src/modes/reef-local-child.ts#settingsManager": {
+			"class": "per-copy-safe",
+			"reason": "In-memory settings owned by the private child session."
+		},
+		"packages/coding-agent/src/modes/reef-local-child.ts#state": {
+			"class": "constant",
+			"reason": "Private child process argument snapshot, not shared session state."
+		},
+		"packages/coding-agent/src/modes/reef-local-session.ts#base": {
+			"class": "constant",
+			"reason": "Schema descriptor built once and never mutated."
+		},
+		"packages/coding-agent/src/modes/reef-local-session.ts#bindingSchema": {
+			"class": "constant",
+			"reason": "Schema descriptor built once and never mutated."
+		},
+		"packages/coding-agent/src/modes/reef-local-session.ts#commandSchema": {
+			"class": "constant",
+			"reason": "Schema descriptor built once and never mutated."
+		},
+		"packages/coding-agent/src/modes/reef-local-session.ts#identity": {
+			"class": "constant",
+			"reason": "Schema descriptor built once and never mutated."
+		},
+		"packages/coding-agent/src/modes/reef-local-session.ts#scopeRequest": {
+			"class": "constant",
+			"reason": "Schema descriptor built once and never mutated."
+		},
+		"packages/coding-agent/src/modes/reef-local-session.ts#scopeSchema": {
+			"class": "constant",
+			"reason": "Schema descriptor built once and never mutated."
+		},
+		"packages/coding-agent/src/modes/reef-local-session.ts#uuid": {
+			"class": "constant",
+			"reason": "Schema descriptor built once and never mutated."
+		},
 		"packages/coding-agent/src/modes/rpc/accepted-transcript-tail.ts#TAIL_KIND": {
 			"class": "constant",
 			"reason": "schema or descriptor built once at load; never written after load"

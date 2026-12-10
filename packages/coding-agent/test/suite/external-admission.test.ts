@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync } from "node:fs";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -111,6 +111,7 @@ describe("external message admission", () => {
 		const target = await harness();
 		const { agent, session } = target;
 		const id = "retired-during-queue-start";
+		const onBoundOutcome = vi.fn();
 		const ids = (messages: ReadonlyArray<Parameters<typeof deliveryIdOf>[0]>) => messages.map(deliveryIdOf);
 		const modelInputIds: Array<string | undefined> = [];
 		agent.transformContext = async (messages) => {
@@ -121,7 +122,7 @@ describe("external message admission", () => {
 		expect(
 			session.externalAdmission.admit(
 				{ delivery_id: id, text: "synthetic follow-up", deliverAs: "followUp" },
-				{ retirementBound: true },
+				{ retirementBound: true, onBoundOutcome },
 			).kind,
 		).toBe("queued");
 		expect(ids(agent.peekQueuedMessages({ all: true }))).toEqual([id]);
@@ -157,6 +158,7 @@ describe("external message admission", () => {
 		expect(modelInputIds, "delivery reported cancelled before context commit").not.toContain(id);
 		expect(ids(agent.state.messages)).not.toContain(id);
 		expect(target.faux.getCallLog()).toHaveLength(0);
+		expect(onBoundOutcome).not.toHaveBeenCalled();
 	});
 
 	it("keeps a bound follow-up in context when entry wins during queue start", async () => {
@@ -165,6 +167,7 @@ describe("external message admission", () => {
 		harnesses.push(target);
 		const { agent, session } = target;
 		const id = "entered-before-retirement";
+		const onBoundOutcome = vi.fn();
 		target.setResponses([fauxAssistantMessage("ack")]);
 
 		const atCutoff: {
@@ -185,7 +188,7 @@ describe("external message admission", () => {
 		expect(
 			session.externalAdmission.admit(
 				{ delivery_id: id, text: "synthetic follow-up", deliverAs: "followUp" },
-				{ retirementBound: true },
+				{ retirementBound: true, onBoundOutcome },
 			).kind,
 		).toBe("queued");
 		expect(agent.peekQueuedMessages({ all: true }).map(deliveryIdOf)).toEqual([id]);
@@ -205,6 +208,82 @@ describe("external message admission", () => {
 			attempts: [{ deliveryId: id, outcome: { kind: "pending" } }],
 		});
 		expect(target.faux.getCallLog()).toHaveLength(1);
+		await session.waitForSettledSessionWork();
+		expect(onBoundOutcome).not.toHaveBeenCalled();
+	});
+
+	it.each(["written", "refused"] as const)(
+		"notifies only the original bound attempt on a confirmed %s",
+		async (kind) => {
+			const target = await harness();
+			const { agent, session, sessionManager } = target;
+			await sessionManager.persistHeaderNow();
+			const path = sessionManager.getSessionFile();
+			if (!path) throw new Error("Expected the synthetic transcript file");
+			target.setResponses([fauxAssistantMessage("ack")]);
+			const input = { delivery_id: "writer-notification", text: "synthetic", deliverAs: "followUp" } as const;
+			const original = vi.fn();
+			const duplicate = vi.fn();
+			expect(session.externalAdmission.admit(input, { retirementBound: true, onBoundOutcome: original }).kind).toBe(
+				"queued",
+			);
+			expect(session.externalAdmission.admit(input, { retirementBound: true, onBoundOutcome: duplicate }).kind).toBe(
+				"already_admitted",
+			);
+			const unsubscribe = agent.subscribe((event) => {
+				if (event.type === "message_start" && deliveryIdOf(event.message) === input.delivery_id) {
+					session.retireBoundDeliveries();
+				}
+			});
+
+			if (kind === "refused") chmodSync(path, 0o444);
+			try {
+				await agent.continueWithQueuedMessages();
+				await session.waitForSettledSessionWork();
+			} finally {
+				unsubscribe();
+				if (kind === "refused") chmodSync(path, 0o644);
+			}
+
+			const rows = readFileSync(path, "utf8")
+				.split("\n")
+				.filter((line) => line.includes(`"delivery_id":"${input.delivery_id}"`));
+			const outcome = kind === "written" ? { kind, entryId: JSON.parse(rows[0] ?? "{}").id } : { kind };
+			expect(rows).toHaveLength(kind === "written" ? 1 : 0);
+			if (outcome.kind === "written") expect(outcome.entryId).toEqual(expect.any(String));
+			expect(original.mock.calls).toEqual([[input.delivery_id, outcome]]);
+			expect(duplicate).not.toHaveBeenCalled();
+			expect(session.boundDeliveryDrainStatus()).toMatchObject({
+				status: "complete",
+				attempts: [{ deliveryId: input.delivery_id, outcome }],
+			});
+		},
+	);
+
+	it("does not notify a bound sender when admission records a failure before writer handoff", async () => {
+		const { agent, session } = await harness();
+		const admission = session.externalAdmission;
+		const id = "pre-writer-failure";
+		const onBoundOutcome = vi.fn();
+		expect(
+			admission.admit(
+				{ delivery_id: id, text: "synthetic", deliverAs: "followUp" },
+				{ retirementBound: true, onBoundOutcome },
+			).kind,
+		).toBe("queued");
+		const carrier = agent.peekQueuedMessages({ all: true }).find((message) => deliveryIdOf(message) === id);
+		if (!carrier) throw new Error("Expected the bound carrier");
+		admission.markBoundInputAppended(carrier);
+		session.retireBoundDeliveries();
+
+		admission.observeRefused(carrier, "synthetic pre-writer failure");
+		await Promise.resolve();
+
+		expect(session.boundDeliveryDrainStatus()).toMatchObject({
+			status: "complete",
+			attempts: [{ deliveryId: id, outcome: { kind: "refused" } }],
+		});
+		expect(onBoundOutcome).not.toHaveBeenCalled();
 	});
 
 	it("starts a turn when idle, writes delivery_id provenance, and moves the id from pending to emitted", async () => {
