@@ -414,6 +414,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	commitQueuedConsumption?: (queue: "steering" | "followUp", messages: AgentMessage[]) => Promise<void>;
 
+	/** @internal Synchronous cutoff for bound input; undefined for ordinary input. */
+	allowInput?: (message: AgentMessage) => boolean | undefined;
+	/** @internal Called just after a bound input enters context, before its message events. */
+	onBoundInputAppended?: (message: AgentMessage) => void;
+
 	/**
 	 * Tool execution mode.
 	 * - "sequential": execute tool calls one by one

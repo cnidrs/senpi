@@ -342,6 +342,10 @@ export class Agent {
 	) => Promise<AfterToolCallResult | undefined>;
 	public finishTurn?: FinishTurn;
 	public queuedInputPort?: QueuedInputPort;
+	public allowInput?: AgentLoopConfig["allowInput"];
+	public onBoundInputAppended?: AgentLoopConfig["onBoundInputAppended"];
+	/** @internal Release abandoned claims and hand off pending writes before publishing the terminal event. */
+	public settleBoundRunInputs?: () => void;
 	public prepareRequest?: PrepareRequest;
 	public prepareNextTurn?: (
 		signal?: AbortSignal,
@@ -507,12 +511,14 @@ export class Agent {
 	 * the messages already queued (an answer the agent asked for, senpi#3785).
 	 */
 	steer(message: AgentMessage, options?: { readonly ahead?: boolean }): void {
+		if (this.allowInput?.(message) === false) return;
 		if (options?.ahead) this.steeringQueue.prepend([message]);
 		else this.steeringQueue.enqueue(message);
 	}
 
 	/** Queue a message to run only after the agent would otherwise stop; `ahead` as for `steer`. */
 	followUp(message: AgentMessage, options?: { readonly ahead?: boolean }): void {
+		if (this.allowInput?.(message) === false) return;
 		if (options?.ahead) this.followUpQueue.prepend([message]);
 		else this.followUpQueue.enqueue(message);
 	}
@@ -812,7 +818,8 @@ export class Agent {
 			restorable,
 			restore: () => {
 				if (!restorable()) return false;
-				pendingQueue.prepend(messages);
+				// The owner can await before giving back a mixed batch; only the bound items may have retired.
+				pendingQueue.prepend(messages.filter((message) => this.allowInput?.(message) !== false));
 				return true;
 			},
 		};
@@ -924,6 +931,8 @@ export class Agent {
 			convertToLlm: this.convertToLlm,
 			transformContext: this.transformContext,
 			getApiKey: this.getApiKey,
+			allowInput: this.allowInput,
+			onBoundInputAppended: this.onBoundInputAppended,
 			getSteeringMessages: async () => {
 				if (skipInitialSteeringPoll) {
 					skipInitialSteeringPoll = false;
@@ -1000,7 +1009,11 @@ export class Agent {
 				this.followUpQueue.hasItems() &&
 				this.lastAssistantStopReason() === "error";
 		} catch (error) {
-			await this.handleRunFailure(error, abortController.signal.aborted && error !== run.listenerFailure);
+			try {
+				this.settleBoundRunInputs?.();
+			} finally {
+				await this.handleRunFailure(error, abortController.signal.aborted && error !== run.listenerFailure);
+			}
 		} finally {
 			this.finishRun();
 		}
@@ -1125,6 +1138,7 @@ export class Agent {
 
 			case "agent_end":
 				this._state.streamingMessage = undefined;
+				this.settleBoundRunInputs?.();
 				break;
 		}
 

@@ -320,7 +320,12 @@ import { normalizeToolExposure, RUNTIME_EXTENSION_PATH, SESSION_CONTROL_DELIVERY
 import { createUserActivitySource, emitUserActivity, type UserActivityKind } from "./extensions/user-activity.ts";
 import { extensionFailureFields } from "./extensions/user-facing-error.ts";
 import { deliveryIdOf, isNoticeDelivery, writtenDeliveryIds } from "./delivery-ids.ts";
-import { ExternalAdmission, type InputHold, type SessionControlDeliveryMessage } from "./external-admission.ts";
+import {
+	type BoundDeliveryDrainStatus,
+	ExternalAdmission,
+	type InputHold,
+	type SessionControlDeliveryMessage,
+} from "./external-admission.ts";
 import { holdsKeepingPeerDelivery } from "./peer-delivery-hold.ts";
 import { HELD_INPUT_ENTRY, type HeldInput, HeldInputs, type HoldInputResult, heldInputHistory } from "./held-inputs.ts";
 import { shouldWarnHighReasoning } from "./high-reasoning-warning.ts";
@@ -480,7 +485,13 @@ import { sessionGrantSet } from "./session-grants.ts";
 import { foldAtLoad, type HistoryReducer, primedHistory } from "./session-history-reduce.ts";
 import type { ChildLifecycleReport, LifecycleApi, SessionLifecycleEvent } from "./session-lifecycle-types.ts";
 import { createSessionLogger, type SessionLogger } from "./session-log.ts";
-import type { BranchSummaryEntry, CompactionEntry, SessionEntry, SessionProjection } from "./session-manager.ts";
+import type {
+	BranchSummaryEntry,
+	CompactionEntry,
+	SessionEntry,
+	SessionProjection,
+	TranscriptWriteOutcome,
+} from "./session-manager.ts";
 import {
 	buildSessionContext,
 	buildSessionProjection,
@@ -1788,7 +1799,9 @@ export class AgentSession {
 		enqueue: (message, lane) => {
 			if (lane === "steer") this.agent.steer(message);
 			else this.agent.followUp(message);
-			if (hasBlockingQuestion(this.sessionManager.getSessionId())) void this._offerDeliveryAsInput(message, lane);
+			if (!this.externalAdmission.isBoundInput(message) && hasBlockingQuestion(this.sessionManager.getSessionId())) {
+				void this._offerDeliveryAsInput(message, lane);
+			}
 		},
 		note: (message, ticket) => {
 			void this.sendCustomMessage(message, { triggerTurn: false, ticket }).catch((error: unknown) => {
@@ -2152,12 +2165,31 @@ export class AgentSession {
 			},
 		});
 		const queuedInputPort = this._pendingInputs.queuedInputPort();
+		const boundFollowUpBarriers = new WeakMap<AgentMessage, () => void>();
+		this.agent.allowInput = (message) => this.externalAdmission.allowBoundInput(message);
+		this.agent.onBoundInputAppended = (message) => {
+			this.externalAdmission.markBoundInputAppended(message);
+			boundFollowUpBarriers.get(message)?.();
+			boundFollowUpBarriers.delete(message);
+		};
+		this.agent.settleBoundRunInputs = () => this._settleBoundRunInputs();
 		this.agent.queuedInputPort = {
 			...queuedInputPort,
-			// A follow-up the core drains starts a new turn, inside the same run: the armed turn's barrier ends here.
 			commitConsumption: (queue, messages) => {
+				for (const message of messages) boundFollowUpBarriers.delete(message);
 				if (queue === "followUp") {
-					this._toolBarrier.clear();
+					if (messages.some((message) => !this.externalAdmission.isBoundInput(message))) {
+						this._toolBarrier.clear();
+					} else {
+						// One native batch starts one turn. A rejected carrier cannot spend its barrier.
+						let cleared = false;
+						const clearOnAppend = () => {
+							if (cleared) return;
+							cleared = true;
+							this._toolBarrier.clear();
+						};
+						for (const message of messages) boundFollowUpBarriers.set(message, clearOnAppend);
+					}
 					// Only drained custom follow-ups open an engine turn. Custom context in the person's initial
 					// prompt batch never crosses this boundary and must keep that person's allowance (senpi#6727).
 					for (const message of messages) {
@@ -4066,7 +4098,7 @@ export class AgentSession {
 				if (this._requestSelectedModel) this._endSelectedModels.set(event, this._requestSelectedModel);
 			}
 			this._lifecycleBinding.controller.observeActivity(event);
-			if (event.type === "message_start") {
+			if (event.type === "message_start" && !this.externalAdmission.isBoundInput(event.message)) {
 				try {
 					const entryId = this._lifecycleBinding.consume(event.message);
 					if (entryId) this._emitEntryAppended(entryId);
@@ -4143,7 +4175,21 @@ export class AgentSession {
 			this._lifecycleEvents.release(heldLifecycle, (held) => this._emit(held));
 			return this._processAgentEvent(queuedEvent, signal);
 		};
-		const tracked = this._agentEventQueueLedger.track(queueEntryLabel(queuedEvent), deliverThenProcess);
+		const boundEnd =
+			queuedEvent.type === "message_end" && this.externalAdmission.isBoundInput(queuedEvent.message)
+				? queuedEvent
+				: undefined;
+		const processEvent =
+			boundEnd === undefined
+				? deliverThenProcess
+				: async (): Promise<void> => {
+						try {
+							await deliverThenProcess();
+						} finally {
+							this._persistInterruptedBoundInput(boundEnd);
+						}
+					};
+		const tracked = this._agentEventQueueLedger.track(queueEntryLabel(queuedEvent), processEvent);
 		const processing = this._agentEventQueue.then(tracked, tracked);
 		this._agentEventQueue =
 			pendingEnd !== undefined
@@ -4494,6 +4540,92 @@ export class AgentSession {
 		);
 	}
 
+	private _persistCustomMessageEnd(
+		message: CustomMessage,
+		event: Extract<AgentEvent, { type: "message_end" }>,
+		consumedEntry: string | undefined,
+	): string | undefined {
+		const bound = this.externalAdmission.isBoundInput(message);
+		if (bound && !this.externalAdmission.beginBoundInputWrite(message)) return undefined;
+		const entryId =
+			(bound ? undefined : consumedEntry) ??
+			this.sessionManager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details, {
+				recoveryOwner: recoveryCarrier(event),
+				...(bound
+					? { onWrite: (outcome: TranscriptWriteOutcome) => this._settleBoundTranscriptWrite(event, outcome) }
+					: {}),
+			});
+		this._incrementMessageRevision();
+		if (bound) {
+			this._entryIdsByMessage.set(message, entryId);
+			return entryId;
+		}
+		this.externalAdmission.observePersisted(message);
+		this._recordWrittenTicket(message, entryId);
+		this._takePersistWatcher(message)?.persisted(entryId);
+		return entryId;
+	}
+
+	private _settleBoundTranscriptWrite(
+		event: Extract<AgentEvent, { type: "message_end" }>,
+		outcome: TranscriptWriteOutcome,
+	): void {
+		const { message } = event;
+		try {
+			if (outcome.kind === "refused") {
+				this._recordMessageEndWriteFailure(event, outcome.error, true);
+			} else {
+				this._entryIdsByMessage.set(message, outcome.entryId);
+				const watcher = this._takePersistWatcher(message);
+				try {
+					this.externalAdmission.observePersisted(message, outcome.entryId);
+				} finally {
+					watcher?.persisted(outcome.entryId);
+				}
+			}
+		} catch (error) {
+			// Reporting failures must not re-enter the writer or change its outcome.
+			this._sessionLogger.warn("bound_message_end_settlement_failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	private _recordMessageEndWriteFailure(
+		event: Extract<AgentEvent, { type: "message_end" }>,
+		error: unknown,
+		writerRefusal = false,
+	): void {
+		// Once handed to the writer, only its evidence can settle the attempt.
+		if (
+			!writerRefusal &&
+			this.externalAdmission.isBoundInput(event.message) &&
+			!this.externalAdmission.isBoundInputAwaitingPersistence(event.message)
+		) {
+			throw error;
+		}
+		const errorMessage = error instanceof Error ? error.message : String(error);
+		this.externalAdmission.observeRefused(event.message, errorMessage);
+		this._transcriptWriteFailures.record(event.message, error);
+		this._takePersistWatcher(event.message)?.failed(error);
+		this._sessionLogger.warn("transcript_write_failed", { role: event.message.role, error: errorMessage });
+		this._emit(carryRecovery(event, { type: "transcript_write_failed", role: event.message.role, errorMessage }));
+		if (!this._promptOwnsRun) this._reportContinuationTranscriptFailure();
+	}
+
+	private _persistInterruptedBoundInput(event: Extract<AgentEvent, { type: "message_end" }>): void {
+		const { message } = event;
+		if (message.role !== "custom" || !this.externalAdmission.isBoundInputAwaitingPersistence(message)) return;
+		try {
+			const refusal = this._transcriptWriteFailures.refusal(message);
+			if (refusal) throw refusal.error;
+			this._recoveryIdentity.observe(event);
+			this._persistCustomMessageEnd(message, event, undefined);
+		} catch (error) {
+			this._recordMessageEndWriteFailure(event, error);
+		}
+	}
+
 	private async _processAgentEvent(event: AgentEvent, signal: AbortSignal): Promise<void> {
 		if (event.type === "agent_start") {
 			this._requiredCompactionTurnError = undefined;
@@ -4569,7 +4701,7 @@ export class AgentSession {
 					? withResolvedToolName(event, (name) => this.resolveToolCallName(name))
 					: event;
 		let consumedEntry: string | undefined;
-		if (event.type === "message_end") {
+		if (event.type === "message_end" && !this.externalAdmission.isBoundInput(event.message)) {
 			try {
 				consumedEntry = this._lifecycleBinding.consumedEntry(event.message);
 			} catch (error) {
@@ -4596,20 +4728,7 @@ export class AgentSession {
 				if (refusal) throw refusal.error;
 				// Check if this is a custom message from extensions
 				if (event.message.role === "custom") {
-					// Persist as CustomMessageEntry
-					entryId =
-						consumedEntry ??
-						this.sessionManager.appendCustomMessageEntry(
-							event.message.customType,
-							event.message.content,
-							event.message.display,
-							event.message.details,
-							{ recoveryOwner: recoveryCarrier(event) },
-						);
-					this._incrementMessageRevision();
-					this.externalAdmission.observePersisted(event.message);
-					this._recordWrittenTicket(event.message, entryId);
-					this._takePersistWatcher(event.message)?.persisted(entryId);
+					entryId = this._persistCustomMessageEnd(event.message, event, consumedEntry);
 				} else if (
 					event.message.role === "user" ||
 					event.message.role === "assistant" ||
@@ -4626,15 +4745,7 @@ export class AgentSession {
 					this.externalAdmission.observePersisted(event.message);
 				}
 			} catch (error) {
-				// The session manager kept nothing, so the turn goes on; the run's owner reports it.
-				const errorMessage = error instanceof Error ? error.message : String(error);
-				// A refused delivery is settled, not left held: a held start would queue every later delivery.
-				this.externalAdmission.observeRefused(event.message, errorMessage);
-				this._takePersistWatcher(event.message)?.failed(error);
-				this._sessionLogger.warn("transcript_write_failed", { role: event.message.role, error: errorMessage });
-				this._transcriptWriteFailures.record(event.message, error);
-				this._emit(carryRecovery(event, { type: "transcript_write_failed", role: event.message.role, errorMessage }));
-				if (!this._promptOwnsRun) this._reportContinuationTranscriptFailure();
+				this._recordMessageEndWriteFailure(event, error);
 			}
 			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
@@ -8204,6 +8315,7 @@ export class AgentSession {
 	/** A removed itemized message is never written: every send waiting on it settles now (senpi#4106). */
 	private _settleRemovedCarriers(removed: readonly AgentMessage[], failure?: AccountUsageLimitError): void {
 		for (const message of removed) {
+			if (this.externalAdmission.cancelBoundInput(message) === false) continue;
 			const watcher = this._takePersistWatcher(message);
 			watcher?.failed(failure ?? new QueuedDeliveryCleared(watcher.itemIds));
 		}
@@ -9778,6 +9890,19 @@ export class AgentSession {
 		return texts.findIndex((text) => text === record.text && ++seen === occurrence);
 	}
 
+	/** Close the in-process cutoff and settle bound deliveries that have not entered context. */
+	retireBoundDeliveries(): void {
+		const removed = this.externalAdmission.retireBoundDeliveries();
+		if (removed.length === 0) return;
+		this._removeQueuedDeliveryCarriers(removed);
+		this._emitQueueUpdate();
+	}
+
+	/** Local evidence only. Neither this observation nor the cutoff waits for the native run. */
+	boundDeliveryDrainStatus(): BoundDeliveryDrainStatus & { readonly incarnationId: string } {
+		return { incarnationId: this._pendingInputs.lifetimeId, ...this.externalAdmission.boundDeliveryDrainStatus() };
+	}
+
 	/**
 	 * Takes every queued cross-session delivery out of the queues unwritten and settles it as `clearQueue` does (its
 	 * engine custody cancelled, a send waiting on it failed, its admission dropped), leaving user input queued. An
@@ -9790,16 +9915,59 @@ export class AgentSession {
 
 	private _takeQueuedDeliveries(failure?: AccountUsageLimitError): void {
 		const removed = this.agent.peekQueuedMessages({ all: true }).filter((queued) => deliveryIdOf(queued) !== undefined);
+		this._removeQueuedDeliveryCarriers(removed, failure);
+		this.externalAdmission.dropQueued();
+		this._emitQueueUpdate();
+	}
+
+	private _removeQueuedDeliveryCarriers(removed: readonly AgentMessage[], failure?: AccountUsageLimitError): void {
 		for (const message of removed) this.agent.removeQueuedMessage(message);
 		const tickets = removed.flatMap((message) => {
 			const ticket = message.role === "custom" ? messageTicket(message) : undefined;
 			return ticket === undefined ? [] : [ticket];
 		});
-		this._releaseQueuedDeliveries(tickets, "cleared");
-		// A hold refusal settles the sender with the typed error and drops the admission, so a redelivery is admitted again.
+		this._settleClearedDeliveries(tickets, removed, failure);
+	}
+
+	private _settleClearedDeliveries(
+		tickets: readonly string[],
+		removed: readonly AgentMessage[],
+		failure?: AccountUsageLimitError,
+	): void {
+		try {
+			this._releaseQueuedDeliveries(tickets, "cleared");
+		} catch (error) {
+			// A mixed clear already removed these carriers; unrelated ticket work cannot strand them.
+			this._settleRemovedCarriers(removed.filter((message) => this.externalAdmission.isBoundInput(message)), failure);
+			throw error;
+		}
+		// A hold refusal settles the sender with the typed error, otherwise it is a queue clear.
 		this._settleRemovedCarriers(removed, failure);
-		this.externalAdmission.dropQueued();
-		this._emitQueueUpdate();
+	}
+
+	private _settleBoundRunInputs(): void {
+		const { abandoned, appended } = this.externalAdmission.takeUnsettledRunInputs(
+			this.agent.peekQueuedMessages({ all: true }),
+		);
+		// The queued message_end owns its fallback, unless a native listener prevented it from reaching us.
+		// Hand missing ends to the session queue before agent_end, but don't make native idle wait on that
+		// queue: preceding extension handlers can themselves wait for native termination.
+		for (const message of appended) {
+			if (this._messageEndPersistence.has(message)) continue;
+			const persist = () => this._persistInterruptedBoundInput({ type: "message_end", message });
+			const settled = this._agentEventQueue.then(persist, persist).catch((error: unknown) => {
+				// The failure and waiter are settled before notifying observers that can throw.
+				this._sessionLogger.warn("bound_message_end_settlement_failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+			this._agentEventQueue = settled;
+			this._messageEndPersistence.set(message, settled);
+		}
+		if (abandoned.length > 0) {
+			this._removeQueuedDeliveryCarriers(abandoned);
+			this._emitQueueUpdate();
+		}
 	}
 
 	/**
@@ -9967,8 +10135,7 @@ export class AgentSession {
 		const clearedDeliveries = this._queuedDeliveryTickets();
 		const clearedMessages = this.agent.peekQueuedMessages({ all: true });
 		this.agent.clearAllQueues();
-		this._releaseQueuedDeliveries(clearedDeliveries, "cleared");
-		this._settleRemovedCarriers(clearedMessages);
+		this._settleClearedDeliveries(clearedDeliveries, clearedMessages);
 		this.externalAdmission.dropQueued();
 		this._emitQueueUpdate();
 		const cleared = { steering, followUp } as ClearedQueue;

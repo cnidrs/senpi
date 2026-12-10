@@ -2,8 +2,9 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionManager } from "../../src/core/session-manager.ts";
+import { OwnedAppend } from "../../src/core/session-owned-append.ts";
 
 /**
  * A session file that refuses a write (EACCES here; ENOSPC or a removed directory in the field)
@@ -100,7 +101,9 @@ describe("SessionManager append after a refused write", () => {
 			() => session.appendCustomEntry("accepted", { n: 2 }),
 		);
 		// Then the caller saw the failure, and the accepted entry is a child of the last written entry
-		expect(error).toMatchObject({ code: "EACCES" });
+		expect(error).toMatchObject({
+			code: process.platform === "win32" ? expect.stringMatching(/^(?:EACCES|EPERM)$/) : "EACCES",
+		});
 		expect((await session.getEntry(followingId))?.parentId).toBe(lastWritten);
 		expect(
 			(await session.getEntries()).some((entry) => entry.type === "custom" && entry.customType === "refused"),
@@ -120,7 +123,9 @@ describe("SessionManager append after a refused write", () => {
 			() => session.appendMessage({ role: "user", content: "next", timestamp: 3 }),
 		);
 		// Then nothing of the refused reply is left behind in memory
-		expect(error).toMatchObject({ code: "EACCES" });
+		expect(error).toMatchObject({
+			code: process.platform === "win32" ? expect.stringMatching(/^(?:EACCES|EPERM)$/) : "EACCES",
+		});
 		expect((await session.getEntry(followingId))?.parentId).toBe(lastWritten);
 		expect(session.getUsageTotals()).toEqual(usageBefore);
 		await expectConsistent(session, file);
@@ -139,7 +144,9 @@ describe("SessionManager append after a refused write", () => {
 			() => session.appendMessage({ role: "user", content: "after", timestamp: 3 }),
 		);
 		// Then no compaction is recorded and the chain runs through the last written entry
-		expect(error).toMatchObject({ code: "EACCES" });
+		expect(error).toMatchObject({
+			code: process.platform === "win32" ? expect.stringMatching(/^(?:EACCES|EPERM)$/) : "EACCES",
+		});
 		expect((await session.getEntries()).some((entry) => entry.type === "compaction")).toBe(false);
 		expect((await session.getEntry(followingId))?.parentId).toBe(lastWritten);
 		await expectConsistent(session, file);
@@ -158,7 +165,9 @@ describe("SessionManager append after a refused write", () => {
 			() => session.appendCustomEntry("session_released", { reason: "hand-over" }),
 		);
 		// Then opening the file again shows every message on the branch that ends at the new entry
-		expect(error).toMatchObject({ code: "EACCES" });
+		expect(error).toMatchObject({
+			code: process.platform === "win32" ? expect.stringMatching(/^(?:EACCES|EPERM)$/) : "EACCES",
+		});
 		const reopened = SessionManager.open(file);
 		expect((await reopened.getBranch()).map((entry) => entry.id)).toEqual(
 			(await session.getEntries()).map((entry) => entry.id),
@@ -178,8 +187,64 @@ describe("SessionManager append after a refused write", () => {
 			() => session.appendCustomEntry("after"),
 		);
 		// Then the session still reports the name the file holds
-		expect(error).toMatchObject({ code: "EACCES" });
+		expect(error).toMatchObject({
+			code: process.platform === "win32" ? expect.stringMatching(/^(?:EACCES|EPERM)$/) : "EACCES",
+		});
 		expect(session.getSessionName()).toBe("kept");
 		await expectConsistent(session, file);
 	});
+});
+
+it("reports a buffered write once when the first flush adopts the existing session header", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "senpi-adopted-write-"));
+	tempDirs.push(dir);
+	const session = SessionManager.create(dir, dir);
+	const file = session.getSessionFile();
+	if (!file) throw new Error("expected a minted session path");
+	SessionManager.open(file, dir, dir);
+	const originalHeader = readFileSync(file, "utf8");
+	const onWrite = vi.fn();
+	const entryId = session.appendCustomMessageEntry("delivery", "buffered", true, undefined, { onWrite });
+	expect(onWrite).not.toHaveBeenCalled();
+	session.appendMessage({ role: "user", content: "flush", timestamp: 1 });
+	await session.transcriptCommitted();
+	expect(readFileSync(file, "utf8").startsWith(originalHeader)).toBe(true);
+	expect(diskEntries(file).filter((entry) => entry.id === entryId)).toHaveLength(1);
+	expect(onWrite.mock.calls).toEqual([[{ kind: "written", entryId }]]);
+});
+
+it("reports a confirmed adoption batch even when a competing writer blocks the next batch", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "senpi-adopted-batches-"));
+	tempDirs.push(dir);
+	const session = SessionManager.create(dir, dir);
+	const file = session.getSessionFile();
+	if (!file) throw new Error("expected a minted session path");
+	const other = SessionManager.open(file, dir, dir);
+	const confirmed = vi.fn();
+	const unconfirmed = vi.fn();
+	const first = session.appendCustomMessageEntry("delivery", "first batch", true, undefined, { onWrite: confirmed });
+	let second: string | undefined;
+	const append = OwnedAppend.prototype.append;
+	const intercept = vi.spyOn(OwnedAppend.prototype, "append").mockImplementationOnce(async function (
+		this: OwnedAppend,
+		bytes,
+	) {
+		await append.call(this, bytes);
+		second = session.appendCustomMessageEntry("delivery", "next batch", true, undefined, { onWrite: unconfirmed });
+		other.appendMessage({ role: "user", content: "competing write", timestamp: 2 });
+	});
+	try {
+		session.appendMessage({ role: "user", content: "flush", timestamp: 1 });
+		await expect(session.transcriptCommitted()).rejects.toMatchObject({
+			cause: { code: "session_transcript_advanced" },
+		});
+		expect(second).toBeDefined();
+		const ids = diskEntries(file).map((entry) => entry.id);
+		expect(ids.filter((id) => id === first)).toHaveLength(1);
+		expect(ids).not.toContain(second);
+		expect(confirmed.mock.calls).toEqual([[{ kind: "written", entryId: first }]]);
+		expect(unconfirmed).not.toHaveBeenCalled();
+	} finally {
+		intercept.mockRestore();
+	}
 });
