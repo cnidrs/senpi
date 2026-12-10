@@ -92,13 +92,7 @@ export interface DeliveryStamp {
  * `capped`: a start answered held with the engine-turn cap. `held`: a start answered held by a hold a peer cannot
  * release, until its held notice is written. Neither opens a run, so neither is busy nor joined (senpi#7628).
  */
-type PendingLane =
-	| ExternalDeliverAs
-	| "start"
-	| "capped"
-	| "held"
-	| (() => boolean)
-	| BoundDelivery;
+type PendingLane = ExternalDeliverAs | "start" | "capped" | "held" | (() => boolean) | BoundDelivery;
 
 type BoundDeliveryOutcome =
 	| { readonly kind: "cancelled" }
@@ -290,7 +284,8 @@ export class ExternalAdmission {
 	cancelBoundInput(message: AgentMessage): boolean | undefined {
 		const attempt = this.boundDeliveries.get(message);
 		if (attempt === undefined) return undefined;
-		if ((attempt.phase !== "queued" && attempt.phase !== "cancelling") || !this.ownsBoundDelivery(attempt)) return false;
+		if ((attempt.phase !== "queued" && attempt.phase !== "cancelling") || !this.ownsBoundDelivery(attempt))
+			return false;
 		this.finishBoundDelivery(attempt, { kind: "cancelled" });
 		return true;
 	}
@@ -405,7 +400,12 @@ export class ExternalAdmission {
 		return this.pending.has(id) || this.emitted.has(id) || this.failed.has(id);
 	}
 
-	private enqueue(id: string, message: SessionControlDeliveryMessage, lane: ExternalDeliverAs, bound: boolean): boolean {
+	private enqueue(
+		id: string,
+		message: SessionControlDeliveryMessage,
+		lane: ExternalDeliverAs,
+		bound: boolean,
+	): boolean {
 		// Admission callbacks can retire the session or reserve the same id reentrantly.
 		if (bound && this.retirementDrain !== undefined) throw new Error(BOUND_DELIVERY_RETIRED);
 		if (this.hasDelivery(id)) return false;

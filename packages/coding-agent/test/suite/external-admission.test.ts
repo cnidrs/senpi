@@ -152,11 +152,7 @@ describe("external message admission", () => {
 			inboxDir: target.tempDir,
 			drain: () => undefined,
 		});
-		expect(registration).toEqual(
-			process.platform === "win32"
-				? { status: "unsupported", reason: "unsupported_platform" }
-				: { status: "unsupported", reason: "unsupported_mode" },
-		);
+		expect(registration).toEqual({ status: "unsupported", reason: "unsupported_mode" });
 	});
 });
 

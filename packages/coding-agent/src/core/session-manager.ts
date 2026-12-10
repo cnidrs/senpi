@@ -2061,7 +2061,7 @@ export class SessionManager {
 			return discardFailedFirstFlushAsync(sessionFile, handle, error);
 		}
 		// Earlier batches are not evidence until the writer has passed the rollback path.
-		for (let i = 0; i < written; i++) this._reportTranscriptWrite(entries[i]!);
+		this._reportTranscriptWrites(entries.slice(0, written));
 		// Synchronous with the last check above: no entry can land between it and the flag.
 		if (this.sessionFile === sessionFile && this.fileEntries === entries && written === entries.length) {
 			this.flushed = true;
