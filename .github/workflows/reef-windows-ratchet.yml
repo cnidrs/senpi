@@ -1,0 +1,75 @@
+name: Reef hosted Windows lint ratchet
+
+on:
+  push:
+    branches: [reef/ci-windows-ratchet-d602a28]
+
+permissions:
+  contents: read
+
+jobs:
+  ratchet:
+    name: Windows lint ratchet (post-merge)
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TESTED_SHA: d602a284041be2fc9788f7141a655b52787c0011
+      BASELINE_SHA256: b7dc9a519f4595432255a0f25ab51e62615309e4ce5e1b9a2e14687a436f1f25
+    steps:
+      - name: Check out the landed tooling commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          persist-credentials: false
+
+      - name: Verify checkout before installing dependencies
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:TESTED_SHA -or $actual -ceq $env:GITHUB_SHA) {
+            throw "Expected landed SHA $env:TESTED_SHA, not the workflow commit. Got: $actual"
+          }
+          @(
+            "Workflow trigger SHA: $env:GITHUB_SHA"
+            "Checked-out SHA: $actual"
+            "Runner: $env:RUNNER_OS/$env:RUNNER_ARCH; image $env:ImageOS $env:ImageVersion"
+            "PowerShell: $($PSVersionTable.PSVersion)"
+          ) | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY
+          git --version
+
+      - name: Set up pinned Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.19.0"
+          package-manager-cache: false
+
+      - name: Install locked dependencies
+        run: npm.cmd ci --ignore-scripts --no-audit --no-fund
+
+      - name: Execute and record the lint ratchet
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:TESTED_SHA) { throw "Checkout changed: $actual" }
+          $baseline = 'scripts/lint-ratchet.baseline.json'
+          $baselineHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $baseline).Hash.ToLowerInvariant()
+          if ($baselineHash -cne $env:BASELINE_SHA256) { throw "Unexpected baseline SHA-256: $baselineHash" }
+          "Baseline SHA-256: $baselineHash"
+          node --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm.cmd --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -p "'Oxlint: ' + require('./node_modules/oxlint/package.json').version + '; oxc-parser: ' + require('./node_modules/oxc-parser/package.json').version"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          node scripts/lint-ratchet.mjs 2>&1 | Tee-Object -Variable ratchetOutput
+          $ratchetExit = $LASTEXITCODE
+          "Ratchet exit code: $ratchetExit" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($ratchetExit -ne 0) { exit $ratchetExit }
+          if ($ratchetOutput -cnotcontains 'lint-ratchet: every count matches the baseline') {
+            throw 'Ratchet did not report a baseline match.'
+          }
+          $afterHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $baseline).Hash.ToLowerInvariant()
+          if ($afterHash -cne $baselineHash) { throw 'Ratchet changed the baseline.' }
