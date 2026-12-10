@@ -453,6 +453,15 @@ export type SessionEntry =
 /** Raw file entry (includes header) */
 export type FileEntry = SessionHeader | SessionEntry;
 
+export type TranscriptWriteOutcome =
+	| { readonly kind: "written"; readonly entryId: string }
+	| { readonly kind: "refused"; readonly entryId: string; readonly error: unknown };
+
+interface TranscriptWriteObserver {
+	notify?: (outcome: TranscriptWriteOutcome) => void;
+	awaitingProjection?: boolean;
+}
+
 /**
  * The whole history of a trimmed mirror in its token-bearing form (senpi#3968): `entries` as `pages` indexed them, then
  * the mirror's entries from `length` on. Valid while the mirror is still `source`.
@@ -1283,6 +1292,8 @@ export class SessionManager {
 	private readonly transcriptFile = new TranscriptFile();
 	private transcriptJournal: TranscriptJournal | undefined;
 	private transcriptBytes = new WeakMap<FileEntry, string>();
+	private readonly writeObservers = new WeakMap<FileEntry, TranscriptWriteObserver>();
+	private readonly projectedEntries = new WeakMap<StoredEntry, FileEntry>();
 	private readonly capturesTranscriptBase = compactUpdatesEnabled();
 	private residentStore = new ResidentStringStore();
 	// The opened file's line index (senpi#3968, senpi#7775): the loaded entries' skeletons name it.
@@ -1435,9 +1446,15 @@ export class SessionManager {
 		this._completeFileLoad(loadedHistory);
 	}
 
-	/** A loaded entry as the mirror keeps it: a skeleton holds no content to externalize, and stays the same object. */
+	/** An entry as the mirror keeps it: a skeleton holds no content to externalize, and stays the same object. */
 	private _resident<T extends FileEntry>(entry: T): T {
-		return isSkeleton(entry) ? entry : this.residentStore.externalize(entry);
+		if (isSkeleton(entry)) return entry;
+		const resident = this.residentStore.externalize(entry);
+		const observer = this.writeObservers.get(entry);
+		// Compaction copies retained entries, but an in-flight write can still hold the original.
+		// Both objects represent the same submission and share its one-shot observer.
+		if (observer?.notify !== undefined) this.writeObservers.set(resident, observer);
+		return resident;
 	}
 
 	/** The loaded entries' line tokens name this index; the store reports it in its stats. */
@@ -1768,10 +1785,11 @@ export class SessionManager {
 				return;
 			}
 		}
+		const written: FileEntry[] = [];
 		try {
 			replaceFileAtomically(
 				this.sessionFile,
-				this._serializedFileEntries(),
+				this._serializedFileEntries(written),
 				this.capturesTranscriptBase ? (identity) => this._captureTranscriptBase(identity, this.fileEntries) : undefined,
 			);
 		} catch (error) {
@@ -1779,6 +1797,7 @@ export class SessionManager {
 			durable.projectionFailed(this.sessionFile, error);
 			return;
 		}
+		this._reportTranscriptWrites(written);
 		durable?.recordWhole(this.sessionFile);
 	}
 
@@ -1854,12 +1873,13 @@ export class SessionManager {
 		return bytes;
 	}
 
-	private *_serializedFileEntries(): Generator<string> {
+	private *_serializedFileEntries(written: FileEntry[]): Generator<string> {
 		const content = this.capturesTranscriptBase ? new BaseContentHash() : undefined;
 		for (const entry of this._hydrate(this.fileEntries)) {
 			const bytes = this._transcriptEntryBytes(entry);
 			if (this.capturesTranscriptBase && !this.transcriptFile.unavailable) this.transcriptBytes.set(entry, bytes);
 			content?.line(bytes);
+			if (this.writeObservers.get(entry)?.notify !== undefined) written.push(entry);
 			yield `${bytes}\n`;
 		}
 		if (content) loadedContentFingerprints.set(this.fileEntries, content.digest());
@@ -2040,6 +2060,8 @@ export class SessionManager {
 			// EEXIST while the entries it was carrying stayed in memory only. Nothing counts as flushed yet.
 			return discardFailedFirstFlushAsync(sessionFile, handle, error);
 		}
+		// Earlier batches are not evidence until the writer has passed the rollback path.
+		this._reportTranscriptWrites(entries.slice(0, written));
 		// Synchronous with the last check above: no entry can land between it and the flag.
 		if (this.sessionFile === sessionFile && this.fileEntries === entries && written === entries.length) {
 			this.flushed = true;
@@ -2130,6 +2152,7 @@ export class SessionManager {
 				durable.projectionFailed(this.sessionFile, error);
 				return bytes;
 			}
+			this._reportTranscriptWrite(entry);
 			if (durable && bound) durable.projected(this.sessionFile, bound);
 			return bytes;
 		}
@@ -2143,6 +2166,8 @@ export class SessionManager {
 		}
 		if (durable) {
 			durable.commitRewrite(this._headerLine(), this._storedEntries([...this.fileEntries, entry]));
+			const observer = this.writeObservers.get(entry);
+			if (observer?.notify !== undefined) observer.awaitingProjection = true;
 			if (durable.projectionStale()) {
 				this.flushed = true;
 				durable.scheduleRepair(this.sessionFile);
@@ -2161,9 +2186,10 @@ export class SessionManager {
 			durable.projectionFailed(this.sessionFile, error);
 			return this._transcriptEntryBytes(entry);
 		}
+		const batch = [...this.fileEntries, entry];
 		let bytes: string | undefined;
 		try {
-			for (const e of [...this.fileEntries, entry]) {
+			for (const e of batch) {
 				const serialized = this._transcriptEntryBytes(e);
 				writeFileSync(fd, `${serialized}\n`);
 				if (e === entry) bytes = serialized;
@@ -2183,6 +2209,7 @@ export class SessionManager {
 		}
 		if (this.capturesTranscriptBase) this._captureTranscriptBase(captureAndCloseFileIdentity(fd, this.sessionFile));
 		else closeSync(fd);
+		this._reportTranscriptWrites(batch);
 		this.flushed = true;
 		if (!this.capturesTranscriptBase) this.transcriptBytes = new WeakMap();
 		// Lifecycle bookkeeping created this file before any conversation, so an empty session can still discard it.
@@ -2192,8 +2219,10 @@ export class SessionManager {
 	}
 
 	private _commitBoundAppend(durable: DurableSessionBinding, entry: SessionEntry): StoredEntry {
-		const stored = { key: storeKeyOf(entry.id), line: this._transcriptEntryBytes(entry) };
+		const stored = this._storedEntry(entry);
 		durable.commitAppend([stored]);
+		const observer = this.writeObservers.get(entry);
+		if (observer?.notify !== undefined) observer.awaitingProjection = true;
 		return stored;
 	}
 
@@ -2223,7 +2252,11 @@ export class SessionManager {
 						this.writeFence.assertOwned(path);
 						reserveSessionWrite(path);
 					},
-					afterReplace: (_path, identity) => {
+					afterReplace: (_path, identity, projected = []) => {
+						for (const stored of projected) {
+							const entry = this.projectedEntries.get(stored);
+							if (entry !== undefined) this._reportTranscriptWrite(entry);
+						}
 						if (this.capturesTranscriptBase) this._captureTranscriptBase(Promise.resolve(identity), this.fileEntries);
 					},
 				},
@@ -2265,10 +2298,35 @@ export class SessionManager {
 		return this._transcriptEntryBytes(header);
 	}
 
-	private _storedEntries(entries: readonly FileEntry[]): { key: string; line: string }[] {
+	private _storedEntry(entry: SessionEntry): StoredEntry {
+		const stored = { key: storeKeyOf(entry.id), line: this._transcriptEntryBytes(entry) };
+		if (this.writeObservers.get(entry)?.notify !== undefined) this.projectedEntries.set(stored, entry);
+		return stored;
+	}
+
+	private _storedEntries(entries: readonly FileEntry[]): StoredEntry[] {
 		return this._hydrate(entries).flatMap((entry) =>
-			entry.type === "session" ? [] : [{ key: storeKeyOf(entry.id), line: this._transcriptEntryBytes(entry) }],
+			entry.type === "session" ? [] : [this._storedEntry(entry)],
 		);
+	}
+
+	private _reportTranscriptWrites(entries: readonly FileEntry[]): void {
+		for (const entry of entries) this._reportTranscriptWrite(entry);
+	}
+
+	private _reportTranscriptWrite(entry: FileEntry): void {
+		if (entry.type !== "session" && this.writeObservers.get(entry)?.notify !== undefined)
+			this._reportTranscriptOutcome(entry, { kind: "written", entryId: entry.id });
+	}
+
+	private _reportTranscriptOutcome(entry: FileEntry, outcome: TranscriptWriteOutcome): void {
+		const observer = this.writeObservers.get(entry);
+		const notify = observer?.notify;
+		if (observer === undefined || notify === undefined) return;
+		delete observer.notify;
+		delete observer.awaitingProjection;
+		// Do not run delivery listeners inside the writer's transaction or failure handling.
+		queueMicrotask(() => notify(outcome));
 	}
 
 	private _appendEntry(
@@ -2276,9 +2334,25 @@ export class SessionManager {
 		shareable?: object,
 		recoveryOwner?: RecoveryCarrier,
 		flow?: () => TranscriptFlow | undefined,
+		onWrite?: (outcome: TranscriptWriteOutcome) => void,
 	): void {
-		const residentEntry = this.residentStore.externalize(entry);
-		const bytes = this._persist(residentEntry);
+		let residentEntry: SessionEntry;
+		try {
+			residentEntry = this.residentStore.externalize(entry);
+		} catch (error) {
+			if (onWrite !== undefined) queueMicrotask(() => onWrite({ kind: "refused", entryId: entry.id, error }));
+			throw error;
+		}
+		if (onWrite !== undefined) this.writeObservers.set(residentEntry, { notify: onWrite });
+		let bytes: string | undefined;
+		try {
+			bytes = this._persist(residentEntry);
+		} catch (error) {
+			// Once the store accepts the entry, a projection/reporting error is not its refusal.
+			if (!this.writeObservers.get(residentEntry)?.awaitingProjection)
+				this._reportTranscriptOutcome(residentEntry, { kind: "refused", entryId: residentEntry.id, error });
+			throw error;
+		}
 		const committed = this._shareMessage(residentEntry, shareable);
 		this._commitEntry(committed);
 		if (this.transcriptJournal) {
@@ -2729,7 +2803,11 @@ export class SessionManager {
 		content: string | (TextContent | ImageContent)[],
 		display: boolean,
 		details?: T,
-		options?: { readonly recoveryOwner?: RecoveryCarrier },
+		options?: {
+			readonly recoveryOwner?: RecoveryCarrier;
+			/** Internal: one outcome for this entry; buffering alone does not notify. */
+			readonly onWrite?: (outcome: TranscriptWriteOutcome) => void;
+		},
 	): string {
 		const entry: CustomMessageEntry<T> = {
 			type: "custom_message",
@@ -2741,7 +2819,7 @@ export class SessionManager {
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 		};
-		this._appendEntry(entry, undefined, options?.recoveryOwner);
+		this._appendEntry(entry, undefined, options?.recoveryOwner, undefined, options?.onWrite);
 		return entry.id;
 	}
 

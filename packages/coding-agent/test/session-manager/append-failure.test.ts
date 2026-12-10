@@ -100,7 +100,9 @@ describe("SessionManager append after a refused write", () => {
 			() => session.appendCustomEntry("accepted", { n: 2 }),
 		);
 		// Then the caller saw the failure, and the accepted entry is a child of the last written entry
-		expect(error).toMatchObject({ code: "EACCES" });
+		expect(error).toMatchObject({
+			code: process.platform === "win32" ? expect.stringMatching(/^(?:EACCES|EPERM)$/) : "EACCES",
+		});
 		expect((await session.getEntry(followingId))?.parentId).toBe(lastWritten);
 		expect(
 			(await session.getEntries()).some((entry) => entry.type === "custom" && entry.customType === "refused"),
@@ -120,7 +122,9 @@ describe("SessionManager append after a refused write", () => {
 			() => session.appendMessage({ role: "user", content: "next", timestamp: 3 }),
 		);
 		// Then nothing of the refused reply is left behind in memory
-		expect(error).toMatchObject({ code: "EACCES" });
+		expect(error).toMatchObject({
+			code: process.platform === "win32" ? expect.stringMatching(/^(?:EACCES|EPERM)$/) : "EACCES",
+		});
 		expect((await session.getEntry(followingId))?.parentId).toBe(lastWritten);
 		expect(session.getUsageTotals()).toEqual(usageBefore);
 		await expectConsistent(session, file);
@@ -139,7 +143,9 @@ describe("SessionManager append after a refused write", () => {
 			() => session.appendMessage({ role: "user", content: "after", timestamp: 3 }),
 		);
 		// Then no compaction is recorded and the chain runs through the last written entry
-		expect(error).toMatchObject({ code: "EACCES" });
+		expect(error).toMatchObject({
+			code: process.platform === "win32" ? expect.stringMatching(/^(?:EACCES|EPERM)$/) : "EACCES",
+		});
 		expect((await session.getEntries()).some((entry) => entry.type === "compaction")).toBe(false);
 		expect((await session.getEntry(followingId))?.parentId).toBe(lastWritten);
 		await expectConsistent(session, file);
@@ -158,7 +164,9 @@ describe("SessionManager append after a refused write", () => {
 			() => session.appendCustomEntry("session_released", { reason: "hand-over" }),
 		);
 		// Then opening the file again shows every message on the branch that ends at the new entry
-		expect(error).toMatchObject({ code: "EACCES" });
+		expect(error).toMatchObject({
+			code: process.platform === "win32" ? expect.stringMatching(/^(?:EACCES|EPERM)$/) : "EACCES",
+		});
 		const reopened = SessionManager.open(file);
 		expect((await reopened.getBranch()).map((entry) => entry.id)).toEqual(
 			(await session.getEntries()).map((entry) => entry.id),
@@ -178,7 +186,9 @@ describe("SessionManager append after a refused write", () => {
 			() => session.appendCustomEntry("after"),
 		);
 		// Then the session still reports the name the file holds
-		expect(error).toMatchObject({ code: "EACCES" });
+		expect(error).toMatchObject({
+			code: process.platform === "win32" ? expect.stringMatching(/^(?:EACCES|EPERM)$/) : "EACCES",
+		});
 		expect(session.getSessionName()).toBe("kept");
 		await expectConsistent(session, file);
 	});

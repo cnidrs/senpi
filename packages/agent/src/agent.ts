@@ -331,6 +331,10 @@ export class Agent {
 	) => Promise<AfterToolCallResult | undefined>;
 	public finishTurn?: FinishTurn;
 	public queuedInputPort?: QueuedInputPort;
+	public allowInput?: AgentLoopConfig["allowInput"];
+	public onBoundInputAppended?: AgentLoopConfig["onBoundInputAppended"];
+	/** @internal Release abandoned claims and hand off pending writes before publishing the terminal event. */
+	public settleBoundRunInputs?: () => void;
 	public prepareRequest?: PrepareRequest;
 	public prepareNextTurn?: (
 		signal?: AbortSignal,
@@ -464,12 +468,12 @@ export class Agent {
 
 	/** Queue a message to be injected after the current assistant turn finishes. */
 	steer(message: AgentMessage): void {
-		this.steeringQueue.enqueue(message);
+		if (this.allowInput?.(message) !== false) this.steeringQueue.enqueue(message);
 	}
 
 	/** Queue a message to run only after the agent would otherwise stop. */
 	followUp(message: AgentMessage): void {
-		this.followUpQueue.enqueue(message);
+		if (this.allowInput?.(message) !== false) this.followUpQueue.enqueue(message);
 	}
 
 	/** Remove one queued steering or follow-up message by identity; false once it was drained into a turn. */
@@ -750,7 +754,8 @@ export class Agent {
 			restorable,
 			restore: () => {
 				if (!restorable()) return false;
-				pendingQueue.prepend(messages);
+				// The owner can await before giving back a mixed batch; only the bound items may have retired.
+				pendingQueue.prepend(messages.filter((message) => this.allowInput?.(message) !== false));
 				return true;
 			},
 		};
@@ -854,6 +859,8 @@ export class Agent {
 			convertToLlm: this.convertToLlm,
 			transformContext: this.transformContext,
 			getApiKey: this.getApiKey,
+			allowInput: this.allowInput,
+			onBoundInputAppended: this.onBoundInputAppended,
 			getSteeringMessages: async () => {
 				if (skipInitialSteeringPoll) {
 					skipInitialSteeringPoll = false;
@@ -922,7 +929,11 @@ export class Agent {
 				this.followUpQueue.hasItems() &&
 				this.lastAssistantStopReason() === "error";
 		} catch (error) {
-			await this.handleRunFailure(error, abortController.signal.aborted);
+			try {
+				this.settleBoundRunInputs?.();
+			} finally {
+				await this.handleRunFailure(error, abortController.signal.aborted);
+			}
 		} finally {
 			this.finishRun();
 		}
@@ -1047,6 +1058,7 @@ export class Agent {
 
 			case "agent_end":
 				this._state.streamingMessage = undefined;
+				this.settleBoundRunInputs?.();
 				break;
 		}
 

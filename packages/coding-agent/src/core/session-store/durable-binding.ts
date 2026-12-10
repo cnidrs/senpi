@@ -30,8 +30,8 @@ export interface DurableStoreBinding {
 export interface ProjectionHooks {
 	/** Throws when this manager may no longer write the file (fenced, moved): the write does not happen. */
 	beforeWrite(path: string): void;
-	/** The file was replaced: its identity changed. */
-	afterReplace(path: string, identity: FileIdentity | undefined): void;
+	/** The file was replaced. A live repair also supplies the exact entry image it projected. */
+	afterReplace(path: string, identity: FileIdentity | undefined, entries?: readonly StoredEntry[]): void;
 }
 
 export interface ProjectionWarning {
@@ -291,9 +291,10 @@ export class DurableSessionBinding {
 			.admit(async () => {
 				if (!this.stale) return;
 				const generation = this.generation;
-				const contents = projectionImage(this.handle.header(), this.handle.entries());
+				const entries = this.handle.entries();
+				const contents = projectionImage(this.handle.header(), entries);
 				this.hooks.beforeWrite(path);
-				this.hooks.afterReplace(path, await replaceWith(this.binding.files, path, contents));
+				this.hooks.afterReplace(path, await replaceWith(this.binding.files, path, contents), entries);
 				if (generation !== this.generation) return this.scheduleRepair(path);
 				this.binding.store.commitSync(this.binding.epoch, [{ op: "delete", key: staleKey(path) }], () => {});
 				this.stale = false;
