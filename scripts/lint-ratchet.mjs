@@ -93,6 +93,34 @@ const CONFIG = "scripts/lint-ratchet.oxlintrc.json";
 const run = (root, command, args) =>
   NodeChildProcess.spawnSync(command, args, { cwd: root, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
 
+const WINDOWS_COMMAND_LIMIT = 32_767; // CreateProcessW limit in UTF-16 code units, including NUL.
+
+// Match libuv's default Windows argv quoting: escape quotes and double the
+// backslashes before a quote or before the closing quote.
+const windowsArgLength = (arg) => {
+  if (arg !== "" && !/[ \t"]/.test(arg)) return arg.length;
+  return 2 + arg.replace(/(\\*)"/g, "$1$1\\\"").replace(/(\\+)$/g, "$1$1").length;
+};
+
+function* windowsBatches(command, args, files) {
+  const prefixLength = 1 + windowsArgLength(command) + args.reduce((length, arg) => length + 1 + windowsArgLength(arg), 0);
+  let length = prefixLength;
+  let batch = [];
+  for (const file of files) {
+    const fileLength = 1 + windowsArgLength(file);
+    if (prefixLength + fileLength > WINDOWS_COMMAND_LIMIT)
+      throw new Error(`Oxlint path does not fit on the Windows command line: ${file}`);
+    if (length + fileLength > WINDOWS_COMMAND_LIMIT) {
+      yield batch;
+      length = prefixLength;
+      batch = [];
+    }
+    batch.push(file);
+    length += fileLength;
+  }
+  if (batch.length > 0) yield batch;
+}
+
 // A diagnostic with no rule code is a parse error: that file's findings cannot be counted. A file
 // oxlint was given but did not lint (`skipped`) cannot be counted either.
 export const lint = (root) => {
@@ -105,20 +133,23 @@ export const lint = (root) => {
     .filter((file) => NodeFS.existsSync(NodePath.join(root, file)));
   const diagnostics = [];
   let skipped = 0;
-  // Batches keep each argv under the OS limit.
-  for (let start = 0; start < files.length; start += 2000) {
-    const batch = files.slice(start, start + 2000);
-    // --no-ignore: no .eslintignore entry, --ignore-path or --ignore-pattern may hide a file and drop
-    // its counts silently. The ratchet's only exclusion is its own file filter above.
-    const result = run(root, NodePath.join(root, "node_modules/.bin/oxlint"), [
-      "--no-ignore",
-      "-c",
-      CONFIG,
-      "--format",
-      "json",
-      ...batch,
-    ]);
-    if (result.error !== undefined || (result.status !== 0 && result.status !== 1))
+  // On Windows the .bin shims are not executables; run the package's CLI with this Node.
+  const windows = NodeProcess.platform === "win32";
+  const command = windows ? NodeProcess.execPath : NodePath.join(root, "node_modules/.bin/oxlint");
+  const args = windows ? [NodePath.join(root, "node_modules/oxlint/bin/oxlint")] : [];
+  // --no-ignore: no .eslintignore entry, --ignore-path or --ignore-pattern may hide a file and drop
+  // its counts silently. The ratchet's only exclusion is its own file filter above.
+  args.push("--no-ignore", "-c", CONFIG, "--format", "json");
+  const batches = windows
+    ? windowsBatches(command, args, files)
+    : Array.from({ length: Math.ceil(files.length / 2000) }, (_, index) =>
+        files.slice(index * 2000, (index + 1) * 2000),
+      );
+  for (const batch of batches) {
+    const result = run(root, command, [...args, ...batch]);
+    if (result.error !== undefined)
+      throw new Error(`oxlint process error: ${result.error.message}`, { cause: result.error });
+    if (result.status !== 0 && result.status !== 1)
       throw new Error(`oxlint failed (status ${String(result.status)}): ${result.stderr}`);
     const parsed = JSON.parse(result.stdout);
     diagnostics.push(...parsed.diagnostics);
