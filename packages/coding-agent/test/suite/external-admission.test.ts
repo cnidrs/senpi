@@ -120,7 +120,8 @@ describe("external message admission", () => {
 		const id = "entered-before-retirement";
 		target.setResponses([fauxAssistantMessage("ack")]);
 
-		const atCutoff = [];
+		const atCutoff: { entered: boolean; retained: boolean; drain: ReturnType<typeof session.boundDeliveryDrainStatus> }[] =
+			[];
 		agent.transformContext = async (messages) => {
 			const entered = messages.some((message) => deliveryIdOf(message) === id);
 			session.retireBoundDeliveries();
