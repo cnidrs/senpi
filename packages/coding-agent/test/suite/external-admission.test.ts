@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SESSION_CONTROL_DELIVERY_TYPE } from "../../src/core/extensions/types.ts";
 import { deliveryIdOf } from "../../src/core/delivery-ids.ts";
@@ -59,6 +60,153 @@ async function deliveryEntries(
 }
 
 describe("external message admission", () => {
+	it("keeps a reentrantly admitted bound delivery when an ordinary admission resumes", async () => {
+		const { agent, session } = await harness();
+		const admission = session.externalAdmission;
+		const id = "reentrant-bound-delivery";
+		const input = { delivery_id: id, text: "ordinary", deliverAs: "followUp", whenIdle: "queue" } as const;
+		let reenter = true;
+		admission.setEditorSource(() => {
+			if (reenter) {
+				reenter = false;
+				expect(admission.admit({ ...input, text: "bound" }, { retirementBound: true }).kind).toBe("queued");
+			}
+			return { revision: 0 };
+		});
+		const ordinary = admission.admit(input);
+		const queued = agent
+			.peekQueuedMessages({ all: true })
+			.filter((message) => message.role === "custom" && deliveryIdOf(message) === id);
+		session.retireBoundDeliveries();
+
+		expect(ordinary.kind).toBe("already_admitted");
+		expect(queued).toMatchObject([{ role: "custom", content: "bound" }]);
+		expect(session.boundDeliveryDrainStatus()).toMatchObject({
+			status: "complete",
+			attempts: [{ deliveryId: id, outcome: { kind: "cancelled" } }],
+		});
+	});
+
+	it("does not credit a bound replacement when an old ordinary input handler completes", async () => {
+		const { session } = await harness();
+		const admission = session.externalAdmission;
+		const id = "late-ordinary-completion";
+		const input = { delivery_id: id, text: "ordinary", deliverAs: "followUp", whenIdle: "queue" } as const;
+		expect(admission.admit(input).kind).toBe("queued");
+		session.clearQueue();
+		expect(admission.admit({ ...input, text: "bound" }, { retirementBound: true }).kind).toBe("queued");
+		// The old ordinary input handler can report handled after clearQueue and redelivery.
+		admission.observeHandled(id);
+		const beforeRetirement = admission.list();
+		session.retireBoundDeliveries();
+
+		expect(beforeRetirement).toMatchObject({ pending: [id], emitted: [] });
+		expect(session.boundDeliveryDrainStatus()).toMatchObject({
+			status: "complete",
+			attempts: [{ deliveryId: id, outcome: { kind: "cancelled" } }],
+		});
+	});
+
+	it("keeps a bound follow-up out of context when retirement wins during queue start", async () => {
+		const target = await harness();
+		const { agent, session } = target;
+		const id = "retired-during-queue-start";
+		const ids = (messages: ReadonlyArray<Parameters<typeof deliveryIdOf>[0]>) => messages.map(deliveryIdOf);
+		const modelInputIds: Array<string | undefined> = [];
+		agent.transformContext = async (messages) => {
+			modelInputIds.push(...ids(messages));
+			return messages;
+		};
+		target.setResponses([fauxAssistantMessage("unexpected request")]);
+		expect(
+			session.externalAdmission.admit(
+				{ delivery_id: id, text: "synthetic follow-up", deliverAs: "followUp" },
+				{ retirementBound: true },
+			).kind,
+		).toBe("queued");
+		expect(ids(agent.peekQueuedMessages({ all: true }))).toEqual([id]);
+
+		let atCutoff:
+			| { queued: boolean; entered: boolean; drain: ReturnType<typeof session.boundDeliveryDrainStatus> }
+			| undefined;
+		agent.state.tools = [
+			{
+				name: "queue_start_control",
+				label: "Queue start control",
+				get description() {
+					if (!atCutoff) {
+						const queued = ids(agent.peekQueuedMessages({ all: true })).includes(id);
+						const entered = ids(agent.state.messages).includes(id);
+						session.retireBoundDeliveries();
+						atCutoff = { queued, entered, drain: session.boundDeliveryDrainStatus() };
+					}
+					return "Synthetic tool declaration";
+				},
+				parameters: Type.Object({}),
+				execute: async () => ({ content: [], details: {} }),
+			},
+		];
+
+		await agent.continueWithQueuedMessages();
+
+		expect(atCutoff).toMatchObject({
+			queued: false,
+			entered: false,
+			drain: { status: "complete", attempts: [{ deliveryId: id, outcome: { kind: "cancelled" } }] },
+		});
+		expect(modelInputIds, "delivery reported cancelled before context commit").not.toContain(id);
+		expect(ids(agent.state.messages)).not.toContain(id);
+		expect(target.faux.getCallLog()).toHaveLength(0);
+	});
+
+	it("keeps a bound follow-up in context when entry wins during queue start", async () => {
+		// A memory-only session keeps the entered delivery pending so retirement captures it.
+		const target = await createHarness();
+		harnesses.push(target);
+		const { agent, session } = target;
+		const id = "entered-before-retirement";
+		target.setResponses([fauxAssistantMessage("ack")]);
+
+		const atCutoff: {
+			entered: boolean;
+			retained: boolean;
+			drain: ReturnType<typeof session.boundDeliveryDrainStatus>;
+		}[] = [];
+		agent.transformContext = async (messages) => {
+			const entered = messages.some((message) => deliveryIdOf(message) === id);
+			session.retireBoundDeliveries();
+			atCutoff.push({
+				entered,
+				retained: messages.some((message) => deliveryIdOf(message) === id),
+				drain: session.boundDeliveryDrainStatus(),
+			});
+			return messages;
+		};
+		expect(
+			session.externalAdmission.admit(
+				{ delivery_id: id, text: "synthetic follow-up", deliverAs: "followUp" },
+				{ retirementBound: true },
+			).kind,
+		).toBe("queued");
+		expect(agent.peekQueuedMessages({ all: true }).map(deliveryIdOf)).toEqual([id]);
+
+		await agent.continueWithQueuedMessages();
+
+		expect(atCutoff).toMatchObject([
+			{
+				entered: true,
+				retained: true,
+				drain: { status: "draining", attempts: [{ deliveryId: id, outcome: { kind: "pending" } }] },
+			},
+		]);
+		expect(agent.state.messages.filter((message) => deliveryIdOf(message) === id)).toHaveLength(1);
+		expect(session.boundDeliveryDrainStatus()).toMatchObject({
+			status: "draining",
+			attempts: [{ deliveryId: id, outcome: { kind: "pending" } }],
+		});
+		expect(target.faux.getCallLog()).toHaveLength(1);
+	});
+
 	it("starts a turn when idle, writes delivery_id provenance, and moves the id from pending to emitted", async () => {
 		const target = await harness();
 		target.setResponses([fauxAssistantMessage("ack")]);
@@ -152,11 +300,7 @@ describe("external message admission", () => {
 			inboxDir: target.tempDir,
 			drain: () => undefined,
 		});
-		expect(registration).toEqual(
-			process.platform === "win32"
-				? { status: "unsupported", reason: "unsupported_platform" }
-				: { status: "unsupported", reason: "unsupported_mode" },
-		);
+		expect(registration).toEqual({ status: "unsupported", reason: "unsupported_mode" });
 	});
 });
 
