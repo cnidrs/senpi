@@ -3988,15 +3988,25 @@ export class AgentSession {
 		}, (held) => this._emit(held));
 		const pendingEnd = pendingMessage;
 
-		const deliverThenProcess = async (): Promise<void> => {
-			try {
-				this._lifecycleEvents.release(heldLifecycle, (held) => this._emit(held));
-				await this._processAgentEvent(queuedEvent, signal);
-			} finally {
-				if (queuedEvent.type === "message_end") this._persistInterruptedBoundInput(queuedEvent);
-			}
+		const deliverThenProcess = (): Promise<void> => {
+			this._lifecycleEvents.release(heldLifecycle, (held) => this._emit(held));
+			return this._processAgentEvent(queuedEvent, signal);
 		};
-		const tracked = this._agentEventQueueLedger.track(queueEntryLabel(queuedEvent), deliverThenProcess);
+		const boundEnd =
+			queuedEvent.type === "message_end" && this.externalAdmission.isBoundInput(queuedEvent.message)
+				? queuedEvent
+				: undefined;
+		const processEvent =
+			boundEnd === undefined
+				? deliverThenProcess
+				: async (): Promise<void> => {
+						try {
+							await deliverThenProcess();
+						} finally {
+							this._persistInterruptedBoundInput(boundEnd);
+						}
+					};
+		const tracked = this._agentEventQueueLedger.track(queueEntryLabel(queuedEvent), processEvent);
 		const processing = this._agentEventQueue.then(tracked, tracked);
 		this._agentEventQueue =
 			pendingEnd !== undefined
