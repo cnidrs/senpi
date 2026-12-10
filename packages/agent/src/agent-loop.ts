@@ -151,9 +151,9 @@ export async function runAgentLoop(
 		await emit({ type: "agent_end", messages: [] });
 		return [];
 	}
-	// Compute tool bookkeeping before events, as for an ordinary prompt, but don't pre-append a mixed batch.
-	const initialMessages = declareToolChanges(context, allowed, config.model);
+	// Select the append path before tool metadata can reenter the cutoff. Bound inputs still recheck at append.
 	const hasBoundInput = allowed.some((message) => allowInput?.(message) === true);
+	const initialMessages = declareToolChanges(context, allowed, config.model);
 	const newMessages: AgentMessage[] = hasBoundInput ? [] : initialMessages.slice();
 	const currentContext: AgentContext = {
 		...context,
