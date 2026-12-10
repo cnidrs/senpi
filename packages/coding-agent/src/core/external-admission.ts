@@ -103,6 +103,8 @@ export interface DeliveryStamp {
 	readonly turnMark?: InputTurnMark;
 	/** Opt-in, in-process delivery: always uses a native queue, never the idle start/held-notice path. */
 	readonly retirementBound?: boolean;
+	/** Receives only the original bound attempt's confirmed writer outcome. */
+	readonly onBoundOutcome?: (deliveryId: string, outcome: BoundWriterOutcome) => void;
 }
 
 /**
@@ -127,10 +129,8 @@ type RetainedCarrier = SessionControlDeliveryMessage & {
 
 type Retain = (lane: ExternalDeliverAs | "start") => RetainedCarrier | undefined;
 
-type BoundDeliveryOutcome =
-	| { readonly kind: "cancelled" }
-	| { readonly kind: "written"; readonly entryId: string }
-	| { readonly kind: "refused" };
+type BoundWriterOutcome = { readonly kind: "written"; readonly entryId: string } | { readonly kind: "refused" };
+type BoundDeliveryOutcome = { readonly kind: "cancelled" } | BoundWriterOutcome;
 
 type BoundDeliveryReceipt = {
 	readonly deliveryId: string;
@@ -140,6 +140,7 @@ type BoundDeliveryReceipt = {
 type BoundDelivery = {
 	readonly receipt: BoundDeliveryReceipt;
 	readonly message: AgentMessage;
+	readonly onOutcome: DeliveryStamp["onBoundOutcome"];
 	phase: "queued" | "appended" | "writing" | "cancelling";
 };
 
@@ -408,7 +409,7 @@ export class ExternalAdmission {
 				return { kind: "turn_conflict", turn_epoch };
 			}
 			const lane = busy && input.deliverAs !== "steer" ? "followUp" : input.deliverAs;
-			if (!this.enqueueBound(id, message, lane)) return alreadyAdmitted();
+			if (!this.enqueueBound(id, message, lane, stamp.onBoundOutcome)) return alreadyAdmitted();
 			return busy && lane === "steer"
 				? { kind: "steered", turn_epoch }
 				: { kind: "queued", turn_epoch, ...this.position(id) };
@@ -532,11 +533,12 @@ export class ExternalAdmission {
 		id: string,
 		message: SessionControlDeliveryMessage,
 		lane: Exclude<ExternalDeliverAs, "notice">,
+		onOutcome: DeliveryStamp["onBoundOutcome"],
 	): boolean {
 		// Admission callbacks can retire the session or reserve the same id reentrantly.
 		if (this.retirementDrain !== undefined) throw new Error(BOUND_DELIVERY_RETIRED);
 		if (this.hasDelivery(id)) return false;
-		const attempt: BoundDelivery = { receipt: { deliveryId: id }, message, phase: "queued" };
+		const attempt: BoundDelivery = { receipt: { deliveryId: id }, message, phase: "queued", onOutcome };
 		this.boundDeliveries.set(message, attempt);
 		this.pending.set(id, attempt);
 		this.port.enqueue(message, lane);
@@ -578,7 +580,11 @@ export class ExternalAdmission {
 	observePersisted(message: AgentMessage, entryId?: string): void {
 		this.fileTakesWrites = true;
 		// A folded turn's one entry carries a run of held deliveries: it settles each of them (senpi#7628).
-		for (const id of this.settlementIds(message, entryId === undefined ? undefined : { kind: "written", entryId })) {
+		for (const id of this.settlementIds(
+			message,
+			entryId === undefined ? undefined : { kind: "written", entryId },
+			true,
+		)) {
 			if (this.emitted.has(id) || typeof this.pending.get(id) === "object") continue;
 			this.pending.delete(id);
 			this.emitted.add(id);
@@ -590,22 +596,30 @@ export class ExternalAdmission {
 	 * The session file refused a delivery's entry: the delivery is settled as failed with `error` and is
 	 * no longer held, so its start stops counting as busy and later deliveries start. It stays with its sender.
 	 */
-	observeRefused(message: AgentMessage, error: string): void {
+	observeRefused(message: AgentMessage, error: string, writerConfirmed = false): void {
 		this.fileTakesWrites = false;
-		for (const id of this.settlementIds(message, { kind: "refused" })) {
+		for (const id of this.settlementIds(message, { kind: "refused" }, writerConfirmed)) {
 			if (this.emitted.has(id) || typeof this.pending.get(id) === "object") continue;
 			this.pending.delete(id);
 			this.failed.set(id, error);
 		}
 	}
 
-	private settlementIds(message: AgentMessage, outcome: BoundDeliveryOutcome | undefined): readonly string[] {
+	private settlementIds(
+		message: AgentMessage,
+		outcome: BoundWriterOutcome | undefined,
+		writerConfirmed: boolean,
+	): readonly string[] {
 		// `message_end` can replace the payload in place, but cannot transfer admission ownership.
 		const attempt = this.boundDeliveries.get(message);
 		if (attempt === undefined) return deliveryIdsOf(message);
 		if (outcome === undefined || !this.ownsBoundDelivery(attempt)) return [];
 		if (attempt.phase !== "writing" && !(attempt.phase === "appended" && outcome.kind === "refused")) return [];
 		this.finishBoundDelivery(attempt, outcome);
+		const notify = attempt.onOutcome;
+		if (writerConfirmed && notify !== undefined) {
+			queueMicrotask(() => notify(attempt.receipt.deliveryId, outcome));
+		}
 		return [attempt.receipt.deliveryId];
 	}
 

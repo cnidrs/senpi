@@ -4605,7 +4605,7 @@ export class AgentSession {
 			throw error;
 		}
 		const errorMessage = error instanceof Error ? error.message : String(error);
-		this.externalAdmission.observeRefused(event.message, errorMessage);
+		this.externalAdmission.observeRefused(event.message, errorMessage, writerRefusal);
 		this._transcriptWriteFailures.record(event.message, error);
 		this._takePersistWatcher(event.message)?.failed(error);
 		this._sessionLogger.warn("transcript_write_failed", { role: event.message.role, error: errorMessage });
