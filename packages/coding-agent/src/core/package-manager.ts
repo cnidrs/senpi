@@ -52,7 +52,6 @@ import type { PackageSource, SettingsManager } from "./settings-manager.ts";
 import { insideSkillRoot, type SkillProvenance, skillProjectRoot } from "./skill-access.ts";
 import { collectAutoSkillEntries, collectSkillEntries } from "./skill-discovery.ts";
 import { BUILTIN_PATH_PREFIX, type SourceScope } from "./source-info.ts";
-import { untrustedProjectSkillBlockers } from "./untrusted-project-skills.ts";
 
 const NETWORK_TIMEOUT_MS = 10000;
 const UPDATE_CHECK_CONCURRENCY = 4;
@@ -92,8 +91,6 @@ export interface ResolvedPaths {
 	skillRoots?: readonly SkillProvenance[];
 	/** SKILL.md files of auto-discovered skill folders that an ignore file hid (senpi#5060). */
 	ignoredSkills?: readonly string[];
-	/** Project skills an untrusted project may not load, each with why: they can run code or widen tools (senpi#8324). */
-	untrustedSkills?: readonly { readonly path: string; readonly reasons: readonly string[] }[];
 	extensions: ResolvedResource[];
 	skills: ResolvedResource[];
 	prompts: ResolvedResource[];
@@ -192,7 +189,6 @@ interface ResourceAccumulator {
 	themes: Map<string, { metadata: PathMetadata; enabled: boolean }>;
 	hooks: Map<string, { metadata: PathMetadata; enabled: boolean }>;
 	ignoredSkills: Set<string>;
-	untrustedSkills: Map<string, readonly string[]>;
 }
 
 /**
@@ -2411,16 +2407,6 @@ export class DefaultPackageManager implements PackageManager {
 				this.addResource(target, path, metadata, enabled);
 			}
 		};
-		// senpi#8324: an untrusted project still brings its plain instruction-text skills; a skill that can run code or
-		// widen tools waits for trust, and is reported with why.
-		const withoutUntrustedSkills = (entries: string[]): string[] =>
-			projectTrusted
-				? entries
-				: entries.filter((entry) => {
-						const reasons = untrustedProjectSkillBlockers(entry);
-						if (reasons.length > 0) accumulator.untrustedSkills.set(entry, reasons);
-						return reasons.length === 0;
-					});
 		const addSkills = (
 			root: string,
 			mode: "pi" | "agents",
@@ -2433,8 +2419,7 @@ export class DefaultPackageManager implements PackageManager {
 				provenance: selected.skillProvenance,
 				onIgnoredSkill: (skillFile) => accumulator.ignoredSkills.add(skillFile),
 			});
-			const allowed = metadata.scope === "project" ? withoutUntrustedSkills(entries) : entries;
-			addResources("skills", allowed, selected, overrides, base);
+			addResources("skills", entries, selected, overrides, base);
 		};
 
 		if (projectTrusted) {
@@ -2662,7 +2647,6 @@ export class DefaultPackageManager implements PackageManager {
 			themes: new Map(),
 			hooks: new Map(),
 			ignoredSkills: new Set(),
-			untrustedSkills: new Map(),
 			unsupportedExtensionFiles: new Set(),
 		};
 	}
@@ -2707,13 +2691,6 @@ export class DefaultPackageManager implements PackageManager {
 			themes: mapToResolved(accumulator.themes),
 			hooks: mapToResolved(accumulator.hooks),
 			ignoredSkills: [...accumulator.ignoredSkills].sort(),
-			...(accumulator.untrustedSkills.size
-				? {
-						untrustedSkills: [...accumulator.untrustedSkills]
-							.sort(([a], [b]) => a.localeCompare(b))
-							.map(([path, reasons]) => ({ path, reasons })),
-					}
-				: {}),
 			...(accumulator.unsupportedExtensionFiles.size
 				? { unsupportedExtensionFiles: [...accumulator.unsupportedExtensionFiles].sort() }
 				: {}),

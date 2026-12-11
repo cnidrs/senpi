@@ -42,6 +42,7 @@ async function project() {
 			mkdirSync(join(dir, file, ".."), { recursive: true });
 			writeFileSync(join(dir, file), text);
 		}
+		return join(dir, "SKILL.md");
 	};
 	const load = async (trusted: boolean) => {
 		if (trusted) await new ProjectTrustStore(agentDir).set(cwd, true);
@@ -70,6 +71,18 @@ describe("project skills in a project that is not trusted (senpi#8324)", () => {
 
 		expect(loaded.names).toEqual(["plain-agents", "plain-senpi"]);
 		expect(loaded.untrusted).toEqual([]);
+	});
+
+	it("rechecks an existing project skill's current declaration when a fresh session reuses discovery", async () => {
+		const fixture = await project();
+		const path = fixture.skill(".senpi/skills", "edited-skill");
+		expect((await fixture.load(false)).names).toContain("edited-skill");
+
+		fixture.skill(".senpi/skills", "edited-skill", "allowed-tools: Read\n");
+		const next = await fixture.load(false);
+
+		expect(next.names).not.toContain("edited-skill");
+		expect(next.untrusted.map((warning) => warning.path)).toContain(path);
 	});
 
 	it("holds back each skill that can run code or widen tools, naming why and how to trust the project", async () => {
