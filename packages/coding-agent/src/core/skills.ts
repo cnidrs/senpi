@@ -20,6 +20,7 @@ import {
 import { addIgnoreRules, shouldSkipSkillWalkDirectoryName } from "./skill-discovery.ts";
 import { readUserSkillSource } from "./skill-source-cache.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
+import { untrustedProjectSkillDiagnostic } from "./untrusted-project-skills.ts";
 
 export { formatSkillsForPrompt } from "./skills-prompt.ts";
 
@@ -115,6 +116,11 @@ export interface LoadSkillsFromDirOptions {
 	allowedSet?: SkillAllowedSet;
 }
 
+interface SkillReadPolicy {
+	allowedSet: SkillAllowedSet | undefined;
+	plainProjectSkillsOnly?: boolean;
+}
+
 function createSkillSourceInfo(filePath: string, baseDir: string, source: string): SourceInfo {
 	switch (source) {
 		case "user":
@@ -154,7 +160,9 @@ export function loadSkillsFromDir(options: LoadSkillsFromDirOptions): LoadSkills
 		selectedRoot: dir,
 		projectRoot: skillProjectRoot(dir),
 	};
-	return loadSkillsFromDirInternal(dir, source, true, undefined, undefined, provenance, options.allowedSet);
+	return loadSkillsFromDirInternal(dir, source, true, undefined, undefined, provenance, {
+		allowedSet: options.allowedSet,
+	});
 }
 
 function loadSkillsFromDirInternal(
@@ -164,7 +172,7 @@ function loadSkillsFromDirInternal(
 	ignoreMatcher?: IgnoreMatcher,
 	rootDir?: string,
 	provenance?: SkillProvenance,
-	allowedSet?: SkillAllowedSet,
+	policy?: SkillReadPolicy,
 	ancestry: ReadonlySet<string> = new Set(),
 ): LoadSkillsResult {
 	const skills: Skill[] = [];
@@ -175,7 +183,7 @@ function loadSkillsFromDirInternal(
 	}
 	let canonical: string;
 	try {
-		authorizeSkillPath(dir, provenance, allowedSet, true);
+		authorizeSkillPath(dir, provenance, policy?.allowedSet, true);
 		canonical = realpathSync.native(dir);
 	} catch (error) {
 		if (error instanceof BlockedSkillLinkError) return { skills, diagnostics: [error.diagnostic] };
@@ -213,7 +221,7 @@ function loadSkillsFromDirInternal(
 				continue;
 			}
 
-			const result = loadSkillFromFile(fullPath, source, provenance, allowedSet);
+			const result = loadSkillFromFile(fullPath, source, provenance, policy);
 			if (result.skill) {
 				skills.push(result.skill);
 			}
@@ -260,7 +268,7 @@ function loadSkillsFromDirInternal(
 					linkedDirectory ? ignore() : ig,
 					root,
 					provenance,
-					allowedSet,
+					policy,
 					descendants,
 				);
 				skills.push(...subResult.skills);
@@ -272,7 +280,7 @@ function loadSkillsFromDirInternal(
 				continue;
 			}
 
-			const result = loadSkillFromFile(fullPath, source, provenance, allowedSet);
+			const result = loadSkillFromFile(fullPath, source, provenance, policy);
 			if (result.skill) {
 				skills.push(result.skill);
 			}
@@ -290,11 +298,12 @@ function loadSkillFromFile(
 	filePath: string,
 	source: string,
 	provenance?: SkillProvenance,
-	allowedSet?: SkillAllowedSet,
+	policy?: SkillReadPolicy,
 	stats?: Stats,
 ): { skill: Skill | null; diagnostics: ResourceDiagnostic[] } {
 	const diagnostics: ResourceDiagnostic[] = [];
 	const isDeclaredSkill = basename(filePath) === "SKILL.md";
+	const allowedSet = policy?.allowedSet;
 
 	let rawContent: string;
 	try {
@@ -333,6 +342,12 @@ function loadSkillFromFile(
 	const hasDescription = typeof description === "string" && description.trim() !== "";
 	if (!isDeclaredSkill && !hasDescription) {
 		return { skill: null, diagnostics };
+	}
+
+	// Discovery may be memoized across sessions; only the checked bytes this load will admit decide project skill trust.
+	if (policy?.plainProjectSkillsOnly && provenance !== undefined && provenance.kind !== "user") {
+		const withheld = untrustedProjectSkillDiagnostic(filePath, frontmatter, provenance, allowedSet);
+		if (withheld !== undefined) return { skill: null, diagnostics: [withheld] };
 	}
 
 	const skillDir = dirname(filePath);
@@ -388,6 +403,8 @@ export interface LoadSkillsOptions {
 	skillPaths: string[];
 	/** Include default skills directories. */
 	includeDefaults: boolean;
+	/** Untrusted sessions admit only plain instruction-text project skills. */
+	plainProjectSkillsOnly?: boolean;
 	provenanceByPath?: ReadonlyMap<string, SkillProvenance>;
 	userSkillRoots?: readonly string[];
 }
@@ -418,6 +435,10 @@ export function loadSkills(options: LoadSkillsOptions): LoadSkillsResult {
 				);
 			}),
 	]);
+	const policy: SkillReadPolicy = {
+		allowedSet,
+		...(options.plainProjectSkillsOnly && { plainProjectSkillsOnly: true }),
+	};
 
 	const skillMap = new Map<string, Skill>();
 	const realPathSet = new Set<string>();
@@ -466,7 +487,7 @@ export function loadSkills(options: LoadSkillsOptions): LoadSkillsResult {
 				undefined,
 				undefined,
 				{ kind: "user", selectedRoot: userRoot },
-				allowedSet,
+				policy,
 			),
 		);
 		addSkills(
@@ -477,7 +498,7 @@ export function loadSkills(options: LoadSkillsOptions): LoadSkillsResult {
 				undefined,
 				undefined,
 				{ kind: "project-auto", selectedRoot: projectSkillsPath, projectRoot },
-				allowedSet,
+				policy,
 			),
 		);
 	}
@@ -525,11 +546,9 @@ export function loadSkills(options: LoadSkillsOptions): LoadSkillsResult {
 				projectRoot,
 			};
 			if (stats.isDirectory()) {
-				addSkills(
-					loadSkillsFromDirInternal(resolvedPath, source, true, undefined, undefined, provenance, allowedSet),
-				);
+				addSkills(loadSkillsFromDirInternal(resolvedPath, source, true, undefined, undefined, provenance, policy));
 			} else if (stats.isFile() && resolvedPath.endsWith(".md")) {
-				const result = loadSkillFromFile(resolvedPath, source, provenance, allowedSet, stats);
+				const result = loadSkillFromFile(resolvedPath, source, provenance, policy, stats);
 				if (result.skill) {
 					addSkills({ skills: [result.skill], diagnostics: result.diagnostics });
 				} else {

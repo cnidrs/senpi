@@ -1185,6 +1185,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				agentDir: this.agentDir,
 				skillPaths,
 				includeDefaults: false,
+				plainProjectSkillsOnly: !this.settingsManager.isProjectTrusted(),
 				provenanceByPath: new Map<string, SkillProvenance>(
 					skillPaths.map((path) => [
 						path,

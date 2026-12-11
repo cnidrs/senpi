@@ -2392,9 +2392,7 @@ export class DefaultPackageManager implements PackageManager {
 		const projectTrusted = this.settingsManager.isProjectTrusted();
 		// omo#15455: under agentDirOnly the user's ~/.agents/skills stays out; stopAt bounds the ancestor walk.
 		const instructionScope = this.settingsManager.getInstructionScope(this.agentDir);
-		const projectAgentsSkillDirs = projectTrusted
-			? collectAncestorAgentsSkillDirs(this.cwd, instructionScope.stopAt)
-			: [];
+		const projectAgentsSkillDirs = collectAncestorAgentsSkillDirs(this.cwd, instructionScope.stopAt);
 
 		const addResources = (
 			resourceType: ResourceType,
@@ -2417,16 +2415,11 @@ export class DefaultPackageManager implements PackageManager {
 			base: string,
 		) => {
 			const selected = this.selectSkillRoot(root, metadata, "project-auto");
-			addResources(
-				"skills",
-				collectAutoSkillEntries(root, mode, {
-					provenance: selected.skillProvenance,
-					onIgnoredSkill: (skillFile) => accumulator.ignoredSkills.add(skillFile),
-				}),
-				selected,
-				overrides,
-				base,
-			);
+			const entries = collectAutoSkillEntries(root, mode, {
+				provenance: selected.skillProvenance,
+				onIgnoredSkill: (skillFile) => accumulator.ignoredSkills.add(skillFile),
+			});
+			addResources("skills", entries, selected, overrides, base);
 		};
 
 		if (projectTrusted) {
@@ -2438,10 +2431,10 @@ export class DefaultPackageManager implements PackageManager {
 				projectOverrides.extensions,
 				projectBaseDir,
 			);
-
-			// Project skills from .pi/
-			addSkills(projectDirs.skills, "pi", projectMetadata, projectOverrides.skills, projectBaseDir);
 		}
+
+		// Project skills from .pi/
+		addSkills(projectDirs.skills, "pi", projectMetadata, projectOverrides.skills, projectBaseDir);
 
 		// Project skills from .agents/ (each with its own baseDir)
 		for (const agentsSkillsDir of projectAgentsSkillDirs) {
@@ -2477,24 +2470,25 @@ export class DefaultPackageManager implements PackageManager {
 			);
 		}
 
-		if (projectTrusted && resolve(legacyProjectBaseDir) !== resolve(projectBaseDir)) {
-			const legacyProjectMetadata: PathMetadata = {
-				...projectMetadata,
-				baseDir: legacyProjectBaseDir,
-			};
-
-			addResources(
-				"extensions",
-				collectAutoExtensionEntries(legacyProjectDirs.extensions, accumulator.unsupportedExtensionFiles),
-				legacyProjectMetadata,
-				projectOverrides.extensions,
-				legacyProjectBaseDir,
-			);
+		const legacyProjectMetadata: PathMetadata = {
+			...projectMetadata,
+			baseDir: legacyProjectBaseDir,
+		};
+		if (resolve(legacyProjectBaseDir) !== resolve(projectBaseDir)) {
 			addSkills(
 				legacyProjectDirs.skills,
 				"pi",
 				legacyProjectMetadata,
 				projectOverrides.skills,
+				legacyProjectBaseDir,
+			);
+		}
+		if (projectTrusted && resolve(legacyProjectBaseDir) !== resolve(projectBaseDir)) {
+			addResources(
+				"extensions",
+				collectAutoExtensionEntries(legacyProjectDirs.extensions, accumulator.unsupportedExtensionFiles),
+				legacyProjectMetadata,
+				projectOverrides.extensions,
 				legacyProjectBaseDir,
 			);
 			addResources(
